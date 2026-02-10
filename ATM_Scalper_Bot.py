@@ -64,6 +64,9 @@ MAX_ENTRY_WAIT = 30 # 30 seconds
 MAX_TRADE_TIME = 600 # 10 minutes
 MAX_LOSSES = 20000
 TRADEBOOK_REFRESH_INTERVAL = 30 * 60 # 30 minutes
+TRADE_COOLDOWN = 60 # 1 minute cooldown between trades after an exit
+MIN_ENTRY_PRICE = 20 # Minimum entry price to avoid illiquid options
+
 
 # ==============================================================================
 # BOT
@@ -91,6 +94,8 @@ class ATMScalpingBot:
         # Risk cache
         self.cached_loss_count = 0
         self.last_tradebook_check = None
+        self.last_exit_time = None
+
 
         self.nifty_ltp = None
         self.stop_event = threading.Event()
@@ -104,6 +109,28 @@ class ATMScalpingBot:
     # ==========================================================================
     # UTILITIES
     # ==========================================================================
+
+    def cancel_all_orders(self):
+        """
+        Cancels all open orders for this strategy using broker-side atomic API.
+        """
+        try:
+            log("WARN", "Cancelling all open orders for strategy")
+            resp = self.client.cancelallorder(strategy=STRATEGY)
+
+            if resp.get("status") != "success":
+                log("ERROR", f"CancelAllOrder failed: {resp}")
+                return
+
+            canceled = resp.get("canceled_orders", [])
+            failed = resp.get("failed_cancellations", [])
+
+            log("INFO", f"Orders cancelled: {len(canceled)}")
+            if failed:
+                log("WARN", f"Failed cancellations: {failed}")
+
+        except Exception as e:
+            log("ERROR", f"CancelAllOrder exception: {e}")
 
     def get_expiry(self):
         log("DEBUG", "Calculating weekly expiry")
@@ -298,6 +325,27 @@ class ATMScalpingBot:
             self.last_tradebook_check = now
             log("RISK", f"Loss cache -> {self.cached_loss_count}")
 
+    def compute_entry_price(self, ltp):
+        """
+        Entry price logic:
+        - Decimal ∈ [0, 0.3] → floor - 1
+        - Decimal > 0.3 → floor
+        - If computed price < 20 → skip trade (return None)
+        """
+        floor_price = int(ltp)
+        decimal = ltp - floor_price
+
+        if decimal <= 0.3:
+            price = floor_price - 1
+        else:
+            price = floor_price
+
+        if price < MIN_ENTRY_PRICE:
+            return None
+
+        return price
+
+
     # ==========================================================================
     # EMA SIGNAL
     # ==========================================================================
@@ -376,6 +424,13 @@ class ATMScalpingBot:
             log("DEBUG", "Entry skipped (risk limit or position already live)")
             return
 
+        # Enforce trade cooldown
+        if self.last_exit_time:
+            elapsed = time.time() - self.last_exit_time
+            if elapsed < TRADE_COOLDOWN:
+                log("DEBUG", f"Cooldown active ({int(TRADE_COOLDOWN - elapsed)}s remaining)")
+                return
+
         direction = self.check_ema_crossover()
 
         if direction is None or not self.nifty_ltp:
@@ -390,8 +445,15 @@ class ATMScalpingBot:
         log("DEBUG", f"Selected option symbol: {self.symbol}")
 
         q = self.client.quotes(symbol=self.symbol, exchange=OPT_EXCH)["data"]
-        self.entry_price = int(q["ltp"])
-        log("DEBUG", f"Option LTP: {q.get('ltp')}")
+
+        raw_ltp = float(q["ltp"])
+        entry_price = self.compute_entry_price(raw_ltp)
+
+        if entry_price is None:
+            log("DEBUG",f"Entry skipped → Computed price < 20 (LTP: {raw_ltp})")
+            return
+
+        self.entry_price = entry_price
 
         log("ENTRY", f"Placing entry -> {self.symbol} @ {self.entry_price} (Nifty LTP: {self.nifty_ltp})")
 
@@ -472,6 +534,7 @@ class ATMScalpingBot:
         )
         log("INFO", "Exit MARKET order placed")
 
+        self.last_exit_time = time.time()
         self.refresh_loss_cache(force=True)
         self.reset_trade()
 
@@ -480,6 +543,7 @@ class ATMScalpingBot:
 
         # TP already exited position at exchange
         # Just reset internal state
+        self.last_exit_time = time.time()
         self.refresh_loss_cache(force=True)
         self.reset_trade()
 
@@ -561,26 +625,22 @@ class ATMScalpingBot:
         """
         Gracefully shuts down the bot.
         - Stops new entries
+        - Cancels ALL open orders for the strategy
         - Exits live position if any
         - Disconnects websocket
         """
         log("WARN", "Graceful shutdown initiated")
 
-        # Signal all threads to stop
+        # Stop all threads
         self.stop_event.set()
         log("INFO", "Stop event set")
 
-        # If a position is live, exit it safely
+        # Cancel all open orders FIRST
+        self.cancel_all_orders()
+
+        # Exit live position if present
         if self.position_live and not self.exit_in_progress:
             log("WARN", "Open position detected during shutdown -> exiting")
-
-            try:
-                # Cancel TP if exists
-                if self.tp_order_id:
-                    self.client.cancelorder(order_id=self.tp_order_id)
-                    log("INFO", f"TP order cancelled during shutdown: {self.tp_order_id}")
-            except Exception:
-                pass
 
             try:
                 self.client.placeorder(
