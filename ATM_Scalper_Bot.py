@@ -1,7 +1,7 @@
 """
 ===============================================================================
-            ATM SCALPING OPTION BUYING BOT (REFERENCE COMPLIANT)
-                         OpenAlgo Python Strategy
+                ATM SCALPING OPTION BUYING BOT
+                    OpenAlgo Python Strategy
 ===============================================================================
 """
 
@@ -66,6 +66,7 @@ MAX_LOSSES = 20000
 TRADEBOOK_REFRESH_INTERVAL = 30 * 60 # 30 minutes
 TRADE_COOLDOWN = 60 # 1 minute cooldown between trades after an exit
 MIN_ENTRY_PRICE = 20 # Minimum entry price to avoid illiquid options
+LOSS_COOLDOWN = 30 * 60  # 30 minutes after a losing trade
 
 
 # ==============================================================================
@@ -95,7 +96,7 @@ class ATMScalpingBot:
         self.cached_loss_count = 0
         self.last_tradebook_check = None
         self.last_exit_time = None
-
+        self.last_loss_time = None
 
         self.nifty_ltp = None
         self.stop_event = threading.Event()
@@ -109,6 +110,16 @@ class ATMScalpingBot:
     # ==========================================================================
     # UTILITIES
     # ==========================================================================
+
+    def update_loss_cooldown(self, prev_loss_count):
+        """
+        If loss count increased after exit, start loss cooldown.
+        """
+        self.refresh_loss_cache(force=True)
+
+        if self.cached_loss_count > prev_loss_count:
+            self.last_loss_time = time.time()
+            log("RISK", "Loss detected -> 30 minute cooldown activated")
 
     def cancel_all_orders(self):
         """
@@ -423,6 +434,14 @@ class ATMScalpingBot:
         if self.cached_loss_count >= MAX_LOSSES or self.position_live:
             log("DEBUG", "Entry skipped (risk limit or position already live)")
             return
+        
+        # Enforce LOSS cooldown
+        if self.last_loss_time:
+            elapsed = time.time() - self.last_loss_time
+            if elapsed < LOSS_COOLDOWN:
+                mins = int((LOSS_COOLDOWN - elapsed) / 60)
+                log("RISK", f"Loss cooldown active ({mins} min remaining)")
+                return
 
         # Enforce trade cooldown
         if self.last_exit_time:
@@ -534,8 +553,9 @@ class ATMScalpingBot:
         )
         log("INFO", "Exit MARKET order placed")
 
+        prev_losses = self.cached_loss_count
         self.last_exit_time = time.time()
-        self.refresh_loss_cache(force=True)
+        self.update_loss_cooldown(prev_losses)
         self.reset_trade()
 
     def handle_tp_exit(self):
@@ -543,10 +563,10 @@ class ATMScalpingBot:
 
         # TP already exited position at exchange
         # Just reset internal state
+        prev_losses = self.cached_loss_count
         self.last_exit_time = time.time()
-        self.refresh_loss_cache(force=True)
+        self.update_loss_cooldown(prev_losses)
         self.reset_trade()
-
 
     # ==========================================================================
     # RESET
