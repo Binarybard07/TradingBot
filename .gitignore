@@ -2,3 +2,5 @@
 .venv
 .env
 *ATM_Scalper.py
+*.csv
+*.json
