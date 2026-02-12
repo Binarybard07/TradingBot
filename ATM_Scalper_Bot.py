@@ -59,14 +59,17 @@ TARGET_POINTS = 1
 
 FAST_EMA_PERIOD = 5
 SLOW_EMA_PERIOD = 15
+RECENT_HIGH_LOOKBACK = 2      # number of completed 1m candles
+HIGH_BUFFER_ATR_MULT = 0.5    # buffer = ATR * this multiplier
+ATR_PERIOD = 14
 
 MAX_ENTRY_WAIT = 30 # 30 seconds
 MAX_TRADE_TIME = 600 # 10 minutes
 MAX_LOSSES = 20000
 TRADEBOOK_REFRESH_INTERVAL = 30 * 60 # 30 minutes
-TRADE_COOLDOWN = 60 # 1 minute cooldown between trades after an exit
+TRADE_COOLDOWN = 50 # 50 seconds cooldown between trades after an exit
 MIN_ENTRY_PRICE = 20 # Minimum entry price to avoid illiquid options
-LOSS_COOLDOWN = 30 * 60  # 30 minutes after a losing trade
+LOSS_COOLDOWN = 10 * 60  # 10 minutes after a losing trade
 
 
 # ==============================================================================
@@ -110,6 +113,64 @@ class ATMScalpingBot:
     # ==========================================================================
     # UTILITIES
     # ==========================================================================
+    def is_near_recent_high(self, symbol, entry_price):
+        """
+        Block entry if price is too close to recent rolling high.
+        Condition:
+            entry_price >= rolling_high - (ATR * multiplier)
+        """
+
+        try:
+            resp = self.client.history(
+                symbol=symbol,
+                exchange=OPT_EXCH,
+                interval="1m",
+                start_date=(datetime.now() - timedelta(minutes=30)).strftime("%Y-%m-%d"),
+                end_date=datetime.now().strftime("%Y-%m-%d")
+            )
+
+            if not isinstance(resp, pd.DataFrame) or resp.empty or len(resp) < ATR_PERIOD + 2:
+                log("DEBUG", "Not enough data for dynamic high check")
+                return False
+
+            df = pd.DataFrame(resp)
+
+            df["high"] = df["high"].astype(float)
+            df["low"] = df["low"].astype(float)
+            df["close"] = df["close"].astype(float)
+
+            # --- Calculate ATR ---
+            df["prev_close"] = df["close"].shift(1)
+
+            df["tr1"] = df["high"] - df["low"]
+            df["tr2"] = (df["high"] - df["prev_close"]).abs()
+            df["tr3"] = (df["low"] - df["prev_close"]).abs()
+
+            df["true_range"] = df[["tr1", "tr2", "tr3"]].max(axis=1)
+            df["atr"] = df["true_range"].rolling(ATR_PERIOD).mean()
+
+            # Use last completed candle
+            df = df.iloc[:-1]
+
+            if len(df) < RECENT_HIGH_LOOKBACK:
+                return False
+
+            rolling_high = df["high"].iloc[-RECENT_HIGH_LOOKBACK:].max()
+            current_atr = df["atr"].iloc[-1]
+
+            buffer = current_atr * HIGH_BUFFER_ATR_MULT
+
+            log("DEBUG", f"Rolling High: {rolling_high}, ATR: {current_atr}, Buffer: {buffer}, Entry: {entry_price}")
+
+            if entry_price >= (rolling_high - buffer):
+                log("RISK", "Entry blocked -> Too close to dynamic rolling high")
+                return True
+
+            return False
+
+        except Exception as e:
+            log("ERROR", f"Dynamic high check failed: {e}")
+            return False
 
     def update_loss_cooldown(self, prev_loss_count):
         """
@@ -356,13 +417,41 @@ class ATMScalpingBot:
 
         return price
 
+    # For future enhancement: This can be used to add an additional filter before entry to improve win rate.
+    def confirm_prev_candle_color(self, direction, df):
+        """
+        Reverse candle logic (pullback confirmation):
+
+        CE -> previous candle must be RED
+        PE -> previous candle must be GREEN
+        """
+
+        if df is None or len(df) < 2:
+            return False
+
+        prev_candle = df.iloc[-2]
+
+        is_green = prev_candle["close"] > prev_candle["open"]
+        is_red = prev_candle["close"] < prev_candle["open"]
+
+        if direction == "CE" and not is_red:
+            log("RISK", "CE blocked -> Previous candle not red (no pullback)")
+            return False
+
+        if direction == "PE" and not is_green:
+            log("RISK", "PE blocked -> Previous candle not green (no pullback)")
+            return False
+
+        return True
 
     # ==========================================================================
     # EMA SIGNAL
     # ==========================================================================
 
     def check_ema_crossover(self):
+
         log("DEBUG", "Checking EMA crossover")
+        
         resp = self.client.history(
             symbol=UNDERLYING,
             exchange=IDX_EXCH,
@@ -372,32 +461,30 @@ class ATMScalpingBot:
         )
 
         if not isinstance(resp, pd.DataFrame) or resp.empty or len(resp) < 2:
-            log("DEBUG", "History response invalid or insufficient")
-            return None
+            return None, None
 
         df = pd.DataFrame(resp)
 
-        # log("DEBUG", f"EMA Crossover Check -> Received {len(df)} historical bars")
+        log("DEBUG", f"EMA Crossover Check -> Received {len(df)} historical bars")
 
         df["close"] = df["close"].astype(float)
+        df["open"] = df["open"].astype(float)
 
         df["ema_fast"] = df["close"].ewm(span=FAST_EMA_PERIOD).mean()
         df["ema_slow"] = df["close"].ewm(span=SLOW_EMA_PERIOD).mean()
 
         if len(df) < 2:
-            log("DEBUG", "Not enough data for EMA crossover check")
-            return None
+            return None, None
 
         curr = df.iloc[-1]
 
         if curr["ema_fast"] > curr["ema_slow"]:
-            log("DEBUG", "EMA crossover signal: CE")
-            return "CE"
-        if curr["ema_fast"] < curr["ema_slow"]:
-            log("DEBUG", "EMA crossover signal: PE")
-            return "PE"
+            return "CE", df
 
-        return None
+        if curr["ema_fast"] < curr["ema_slow"]:
+            return "PE", df
+
+        return None, df
 
     # ==========================================================================
     # ENTRY FILL
@@ -441,6 +528,7 @@ class ATMScalpingBot:
             if elapsed < LOSS_COOLDOWN:
                 mins = int((LOSS_COOLDOWN - elapsed) / 60)
                 log("RISK", f"Loss cooldown active ({mins} min remaining)")
+                time.sleep(60)  # brief sleep to avoid log spamming
                 return
 
         # Enforce trade cooldown
@@ -448,12 +536,18 @@ class ATMScalpingBot:
             elapsed = time.time() - self.last_exit_time
             if elapsed < TRADE_COOLDOWN:
                 log("DEBUG", f"Cooldown active ({int(TRADE_COOLDOWN - elapsed)}s remaining)")
+                time.sleep(5)  # brief sleep to avoid log spamming
                 return
 
-        direction = self.check_ema_crossover()
+        direction, df = self.check_ema_crossover()
 
         if direction is None or not self.nifty_ltp:
             log("DEBUG", "Entry skipped (no signal or missing index LTP)")
+            return
+        
+        # Confirm previous candle color
+        if direction and not self.confirm_prev_candle_color(direction, df):
+            log("DEBUG", "Entry skipped (previous candle color mismatch)")
             return
 
         log("SIGNAL", f"EMA crossover detected -> {direction} signal")
@@ -474,6 +568,10 @@ class ATMScalpingBot:
 
         self.entry_price = entry_price
 
+        # Block trade if near recent high
+        if self.is_near_recent_high(self.symbol, self.entry_price):
+            return
+
         log("ENTRY", f"Placing entry -> {self.symbol} @ {self.entry_price} (Nifty LTP: {self.nifty_ltp})")
 
         resp = self.client.placeorder(
@@ -484,7 +582,7 @@ class ATMScalpingBot:
             quantity=QTY,
             price_type="LIMIT",
             price=self.entry_price,
-            product="NRML"
+            product="MIS"
         )
 
         if resp["status"] != "success":
@@ -515,7 +613,7 @@ class ATMScalpingBot:
             quantity=QTY,
             price_type="LIMIT",
             price=self.target_price,
-            product="NRML"
+            product="MIS"
         )
 
         self.tp_order_id = tp["orderid"]
@@ -549,7 +647,7 @@ class ATMScalpingBot:
             action="SELL",
             quantity=QTY,
             price_type="MARKET",
-            product="NRML"
+            product="MIS"
         )
         log("INFO", "Exit MARKET order placed")
 
@@ -670,7 +768,7 @@ class ATMScalpingBot:
                     action="SELL",
                     quantity=QTY,
                     price_type="MARKET",
-                    product="NRML"
+                    product="MIS"
                 )
                 log("INFO", "Shutdown exit MARKET order placed")
             except Exception as e:
