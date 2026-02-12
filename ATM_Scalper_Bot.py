@@ -180,7 +180,7 @@ class ATMScalpingBot:
 
         if self.cached_loss_count > prev_loss_count:
             self.last_loss_time = time.time()
-            log("RISK", "Loss detected -> 30 minute cooldown activated")
+            log("RISK", f"Loss detected -> {LOSS_COOLDOWN/60} minute cooldown activated")
 
     def cancel_all_orders(self):
         """
@@ -228,7 +228,7 @@ class ATMScalpingBot:
             return False
 
         try:
-            resp = self.client.orderstatus(order_id=self.tp_order_id)
+            resp = self.client.orderstatus(order_id=self.tp_order_id, strategy=STRATEGY)
             if resp.get("status") != "success":
                 log("ERROR", f"TP status check failed response: {resp}")
                 return False
@@ -494,7 +494,7 @@ class ATMScalpingBot:
         log("INFO", f"Waiting for entry fill: {self.entry_order_id}")
         start = time.time()
         while time.time() - start < MAX_ENTRY_WAIT:
-            status = self.client.orderstatus(order_id=self.entry_order_id)["data"]["order_status"].lower()
+            status = self.client.orderstatus(order_id=self.entry_order_id, strategy=STRATEGY)["data"]["order_status"].lower()
             log("DEBUG", f"Entry order status: {status}")
             if status == "complete":
                 self.entry_filled = True
@@ -506,7 +506,7 @@ class ATMScalpingBot:
                 return False
             time.sleep(0.5)
 
-        self.client.cancelorder(order_id=self.entry_order_id)
+        self.client.cancelorder(order_id=self.entry_order_id, strategy=STRATEGY)
         log("WARN", "Entry order timed out and was cancelled")
         return False
 
@@ -634,7 +634,7 @@ class ATMScalpingBot:
 
         if self.tp_order_id:
             try:
-                self.client.cancelorder(order_id=self.tp_order_id)
+                self.client.cancelorder(order_id=self.tp_order_id, strategy=STRATEGY)
                 log("INFO", f"TP order cancelled: {self.tp_order_id}")
             except:
                 log("WARN", "Failed to cancel TP order")
