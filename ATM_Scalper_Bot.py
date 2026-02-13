@@ -702,8 +702,8 @@ class ATMScalpingBot:
             if ltp <= self.stoploss_price:
                 log("INFO", f"Stoploss condition met: LTP {ltp} <= SL {self.stoploss_price}")
                 self.place_exit("STOPLOSS HIT")
-            elif (datetime.now() - self.entry_time).seconds >= MAX_TRADE_TIME:
-                log("INFO", "Time exit condition met")
+            elif (datetime.now() - self.entry_time).total_seconds() >= MAX_TRADE_TIME:
+                log("INFO", f"Time-based exit condition met: Trade duration exceeded {MAX_TRADE_TIME} seconds")
                 self.place_exit("TIME EXIT")
 
     # ==========================================================================
