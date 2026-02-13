@@ -5,6 +5,8 @@
 ===============================================================================
 """
 
+import numpy as np
+import kand
 from openalgo import api
 import pandas as pd
 from datetime import datetime, timedelta
@@ -81,6 +83,14 @@ class ATMScalpingBot:
     def __init__(self):
         self.client = api(api_key=API_KEY, host=API_HOST, ws_url=WS_URL)
 
+
+        # EMA state
+        self.last_processed_minute = None
+        self.fast_ema = None
+        self.slow_ema = None
+        self.cached_direction = None
+        self.ema_initialized = False
+
         # Position state
         self.position_live = False
         self.entry_filled = False
@@ -108,11 +118,14 @@ class ATMScalpingBot:
 
         self.refresh_loss_cache(force=True)
         self.recover_open_position()
+        self.initialize_ema()
+
         log("INFO", "Bot initialized")
 
     # ==========================================================================
     # UTILITIES
     # ==========================================================================
+
     def is_near_recent_high(self, symbol, entry_price):
         """
         Block entry if price is too close to recent rolling high.
@@ -417,7 +430,6 @@ class ATMScalpingBot:
 
         return price
 
-    # For future enhancement: This can be used to add an additional filter before entry to improve win rate.
     def confirm_prev_candle_color(self, direction, df):
         """
         Reverse candle logic (pullback confirmation):
@@ -426,10 +438,11 @@ class ATMScalpingBot:
         PE -> previous candle must be GREEN
         """
 
-        if df is None or len(df) < 2:
+        if df is None or len(df) < 1:
+            log("DEBUG", "Previous candle color check skipped (no data)")
             return False
 
-        prev_candle = df.iloc[-2]
+        prev_candle = df.iloc[-1]  # last completed candle
 
         is_green = prev_candle["close"] > prev_candle["open"]
         is_red = prev_candle["close"] < prev_candle["open"]
@@ -448,43 +461,137 @@ class ATMScalpingBot:
     # EMA SIGNAL
     # ==========================================================================
 
-    def check_ema_crossover(self):
+    def initialize_ema(self):
+        """
+        One-time EMA bootstrap using kand.ema
+        """
 
-        log("DEBUG", "Checking EMA crossover")
-        
-        resp = self.client.history(
-            symbol=UNDERLYING,
-            exchange=IDX_EXCH,
-            interval="1m",
-            start_date=(datetime.now() - timedelta(minutes=20)).strftime("%Y-%m-%d"),
-            end_date=datetime.now().strftime("%Y-%m-%d")
-        )
+        try:
+            resp = self.client.history(
+                symbol=UNDERLYING,
+                exchange=IDX_EXCH,
+                interval="1m",
+                start_date=(datetime.now() - timedelta(minutes=600)).strftime("%Y-%m-%d"),
+                end_date=datetime.now().strftime("%Y-%m-%d")
+            )
 
-        if not isinstance(resp, pd.DataFrame) or resp.empty or len(resp) < 2:
+            if not isinstance(resp, pd.DataFrame) or resp.empty:
+                log("ERROR", "EMA initialization failed: No historical data")
+                return False
+
+            df = pd.DataFrame(resp)
+
+            log("DEBUG", f"EMA initialization data points: {len(df)}")
+
+            if len(df) < SLOW_EMA_PERIOD + 5:
+                return False
+
+            df = df.iloc[:-1]  # completed candles only
+
+            log("DEBUG", f"DF in initialization after dropping last candle: {df}")
+
+            close = df["close"].astype(float).to_numpy(dtype=np.float64)
+
+            fast_arr = kand.ema(close, FAST_EMA_PERIOD)
+            slow_arr = kand.ema(close, SLOW_EMA_PERIOD)
+
+            self.fast_ema = fast_arr[~np.isnan(fast_arr)][-1]
+            self.slow_ema = slow_arr[~np.isnan(slow_arr)][-1]
+
+            log("DEBUG", f"Initial EMA values -> Fast: {self.fast_ema}, Slow: {self.slow_ema}")
+
+            self.cached_direction = (
+                "CE" if self.fast_ema > self.slow_ema else
+                "PE" if self.fast_ema < self.slow_ema else
+                None
+            )
+
+            self.last_processed_minute = datetime.now().replace(second=0, microsecond=0)
+            self.ema_initialized = True
+
+            log("INFO", f"EMA initialized. Direction: {self.cached_direction}")
+
+            return True
+
+        except Exception as e:
+            log("ERROR", f"EMA initialization failed: {e}")
+            return False
+
+
+    def check_ema_state(self):
+        """
+        Incremental EMA update using kand.ema_inc
+        History fetched ONLY when new candle appears.
+        """
+
+        try:
+            current_minute = datetime.now().replace(second=0, microsecond=0)
+
+            # Not a new candle → return cached direction
+            if self.last_processed_minute == current_minute:
+                return self.cached_direction, None
+
+            # If EMA not initialized → initialize
+            if not self.ema_initialized:
+                log("DEBUG", "EMA not initialized; initializing now")
+                if not self.initialize_ema():
+                    log("ERROR", "EMA initialization failed during check; returning None")
+                    return None, None
+
+            # New minute detected
+            self.last_processed_minute = current_minute
+
+            # Fetch only last 2 candles
+            resp = self.client.history(
+                symbol=UNDERLYING,
+                exchange=IDX_EXCH,
+                interval="1m",
+                start_date=(datetime.now() - timedelta(minutes=3)).strftime("%Y-%m-%d"),
+                end_date=datetime.now().strftime("%Y-%m-%d")
+            )
+
+            if not isinstance(resp, pd.DataFrame) or resp.empty:
+                log("ERROR", "EMA incremental update failed: No historical data")
+                return None, None
+
+            df = pd.DataFrame(resp)
+
+            # Completed candle only
+            df = df.iloc[:-1]
+
+            if len(df) < 1:
+                log("ERROR", "EMA incremental update failed: No completed candles")
+                return None, None
+
+            latest_close = float(df["close"].iloc[-1])
+
+            # ---- Incremental EMA Update ----
+            self.fast_ema = kand.ema_inc(
+                latest_close,
+                self.fast_ema,
+                FAST_EMA_PERIOD
+            )
+
+            self.slow_ema = kand.ema_inc(
+                latest_close,
+                self.slow_ema,
+                SLOW_EMA_PERIOD
+            )
+
+            if self.fast_ema > self.slow_ema:
+                self.cached_direction = "CE"
+            elif self.fast_ema < self.slow_ema:
+                self.cached_direction = "PE"
+            else:
+                self.cached_direction = None
+
+            log("DEBUG", f"EMA updated incrementally. Direction: {self.cached_direction}")
+
+            return self.cached_direction, df
+
+        except Exception as e:
+            log("ERROR", f"EMA incremental update failed: {e}")
             return None, None
-
-        df = pd.DataFrame(resp)
-
-        log("DEBUG", f"EMA Crossover Check -> Received {len(df)} historical bars")
-
-        df["close"] = df["close"].astype(float)
-        df["open"] = df["open"].astype(float)
-
-        df["ema_fast"] = df["close"].ewm(span=FAST_EMA_PERIOD).mean()
-        df["ema_slow"] = df["close"].ewm(span=SLOW_EMA_PERIOD).mean()
-
-        if len(df) < 2:
-            return None, None
-
-        curr = df.iloc[-1]
-
-        if curr["ema_fast"] > curr["ema_slow"]:
-            return "CE", df
-
-        if curr["ema_fast"] < curr["ema_slow"]:
-            return "PE", df
-
-        return None, df
 
     # ==========================================================================
     # ENTRY FILL
@@ -539,10 +646,10 @@ class ATMScalpingBot:
                 time.sleep(5)  # brief sleep to avoid log spamming
                 return
 
-        direction, df = self.check_ema_crossover()
+        direction, df = self.check_ema_state()
 
         if direction is None or not self.nifty_ltp:
-            log("DEBUG", "Entry skipped (no signal or missing index LTP)")
+            log("DEBUG", "Entry skipped (no direction or missing index LTP)")
             return
         
         # Confirm previous candle color
@@ -563,7 +670,7 @@ class ATMScalpingBot:
         entry_price = self.compute_entry_price(raw_ltp)
 
         if entry_price is None:
-            log("DEBUG",f"Entry skipped → Computed price < 20 (LTP: {raw_ltp})")
+            log("INFO",f"Entry skipped → Computed price < {MIN_ENTRY_PRICE} (LTP: {raw_ltp})")
             return
 
         self.entry_price = entry_price
@@ -692,7 +799,7 @@ class ATMScalpingBot:
 
         if symbol == UNDERLYING:
             self.nifty_ltp = ltp
-            log("DEBUG", f"Index LTP update: {self.nifty_ltp}")
+            # log("DEBUG", f"Index LTP update: {self.nifty_ltp}")
             return
 
         if not self.entry_filled or self.exit_in_progress:
