@@ -5,15 +5,16 @@
 ===============================================================================
 """
 
-import numpy as np
+import os
 import kand
-from openalgo import api
-import pandas as pd
-from datetime import datetime, timedelta
-import threading
 import time
 import dotenv
-import os
+import threading
+import numpy as np
+import pandas as pd
+from openalgo import api
+from collections import deque
+from datetime import datetime, timedelta
 
 dotenv.load_dotenv()
 
@@ -81,8 +82,8 @@ LOSS_COOLDOWN = 10 * 60  # 10 minutes after a losing trade
 class ATMScalpingBot:
 
     def __init__(self):
-        self.client = api(api_key=API_KEY, host=API_HOST, ws_url=WS_URL)
 
+        self.client = api(api_key=API_KEY, host=API_HOST, ws_url=WS_URL)
 
         # EMA state
         self.last_processed_minute = None
@@ -90,6 +91,13 @@ class ATMScalpingBot:
         self.slow_ema = None
         self.cached_direction = None
         self.ema_initialized = False
+
+        # ATR state
+        self.atr_value = None
+        self.prev_close = None
+        self.atr_symbol = None
+        self.atr_initialized = False
+        self.recent_highs = deque(maxlen=RECENT_HIGH_LOOKBACK)
 
         # Position state
         self.position_live = False
@@ -111,7 +119,7 @@ class ATMScalpingBot:
         self.last_exit_time = None
         self.last_loss_time = None
 
-        self.nifty_ltp = None
+        self.underlying_ltp = None
         self.stop_event = threading.Event()
 
         self.index_instrument = [{"exchange": IDX_EXCH, "symbol": UNDERLYING}]
@@ -126,64 +134,143 @@ class ATMScalpingBot:
     # UTILITIES
     # ==========================================================================
 
-    def is_near_recent_high(self, symbol, entry_price):
+    def initialize_atr(self, symbol):
         """
-        Block entry if price is too close to recent rolling high.
-        Condition:
-            entry_price >= rolling_high - (ATR * multiplier)
+        Bootstrap ATR for new symbol using kand.atr.
+        Resets state if symbol changes.
         """
 
         try:
+            # Reset if symbol changed
+            if symbol != self.atr_symbol:
+                self.atr_value = None
+                self.prev_close = None
+                self.recent_highs.clear()
+                self.atr_initialized = False
+                self.atr_symbol = symbol
+
             resp = self.client.history(
                 symbol=symbol,
                 exchange=OPT_EXCH,
                 interval="1m",
-                start_date=(datetime.now() - timedelta(minutes=30)).strftime("%Y-%m-%d"),
+                start_date=(datetime.now() - timedelta(minutes=50)).strftime("%Y-%m-%d"),
                 end_date=datetime.now().strftime("%Y-%m-%d")
             )
 
-            if not isinstance(resp, pd.DataFrame) or resp.empty or len(resp) < ATR_PERIOD + 2:
-                log("DEBUG", "Not enough data for dynamic high check")
+            if not isinstance(resp, pd.DataFrame) or resp.empty:
+                log("ERROR", f"ATR initialization failed for {symbol}: No historical data")
                 return False
 
             df = pd.DataFrame(resp)
 
-            df["high"] = df["high"].astype(float)
-            df["low"] = df["low"].astype(float)
-            df["close"] = df["close"].astype(float)
-
-            # --- Calculate ATR ---
-            df["prev_close"] = df["close"].shift(1)
-
-            df["tr1"] = df["high"] - df["low"]
-            df["tr2"] = (df["high"] - df["prev_close"]).abs()
-            df["tr3"] = (df["low"] - df["prev_close"]).abs()
-
-            df["true_range"] = df[["tr1", "tr2", "tr3"]].max(axis=1)
-            df["atr"] = df["true_range"].rolling(ATR_PERIOD).mean()
-
-            # Use last completed candle
-            df = df.iloc[:-1]
-
-            if len(df) < RECENT_HIGH_LOOKBACK:
+            if len(df) < ATR_PERIOD + 5:
+                log("ERROR", f"ATR initialization failed for {symbol}: Not enough data")
                 return False
 
-            rolling_high = df["high"].iloc[-RECENT_HIGH_LOOKBACK:].max()
-            current_atr = df["atr"].iloc[-1]
+            df = df.iloc[:-1]  # completed candles only
 
-            buffer = current_atr * HIGH_BUFFER_ATR_MULT
+            high = df["high"].astype(float).to_numpy(dtype=np.float64)
+            low = df["low"].astype(float).to_numpy(dtype=np.float64)
+            close = df["close"].astype(float).to_numpy(dtype=np.float64)
 
-            log("DEBUG", f"Rolling High: {rolling_high}, ATR: {current_atr}, Buffer: {buffer}, Entry: {entry_price}")
+            atr_arr = kand.atr(high, low, close, ATR_PERIOD)
+            valid_atr = atr_arr[~np.isnan(atr_arr)]
 
-            if entry_price >= (rolling_high - buffer):
-                log("RISK", "Entry blocked -> Too close to dynamic rolling high")
-                return True
+            if len(valid_atr) == 0:
+                log("ERROR", f"ATR initialization failed for {symbol}: No valid ATR values")
+                return False
 
-            return False
+            self.atr_value = valid_atr[-1]
+            self.prev_close = close[-1]
+
+            self.recent_highs.extend(high[-RECENT_HIGH_LOOKBACK:])
+
+            self.atr_initialized = True
+
+            log("INFO", f"ATR initialized for {symbol}: {self.atr_value}")
+
+            return True
 
         except Exception as e:
-            log("ERROR", f"Dynamic high check failed: {e}")
+            log("ERROR", f"ATR initialization failed: {e}")
             return False
+
+    def update_atr_incremental(self, symbol):
+        """
+        Incrementally update ATR using kand.atr_inc.
+        Called once per new completed candle.
+        """
+
+        try:
+            if symbol != self.atr_symbol or not self.atr_initialized:
+                log("DEBUG", f"ATR incremental update skipped for {symbol} (not initialized or symbol changed)")
+                self.initialize_atr(symbol)
+                return
+
+            resp = self.client.history(
+                symbol=symbol,
+                exchange=OPT_EXCH,
+                interval="1m",
+                start_date=(datetime.now() - timedelta(minutes=3)).strftime("%Y-%m-%d"),
+                end_date=datetime.now().strftime("%Y-%m-%d")
+            )
+
+            if not isinstance(resp, pd.DataFrame) or resp.empty:
+                log("ERROR", f"ATR incremental update failed for {symbol}: No historical data")
+                return
+
+            df = pd.DataFrame(resp)
+            df = df.iloc[:-1]  # completed candles only
+
+            if len(df) < 1:
+                log("ERROR", f"ATR incremental update skipped for {symbol}: Not enough data")
+                return
+
+            latest = df.iloc[-1]
+
+            high = float(latest["high"])
+            low = float(latest["low"])
+            close = float(latest["close"])
+
+            # ---- Incremental ATR ----
+            self.atr_value = kand.atr_inc(
+                high,
+                low,
+                self.prev_close,
+                self.atr_value,
+                ATR_PERIOD
+            )
+
+            self.prev_close = close
+            self.recent_highs.append(high)
+
+            log("DEBUG", f"ATR updated for {symbol}: {self.atr_value}")
+
+        except Exception as e:
+            log("ERROR", f"ATR incremental update failed: {e}")
+
+    def is_near_recent_high(self, entry_price):
+        """
+        Uses cached ATR and rolling highs.
+        No history calls.
+        """
+
+        if not self.atr_initialized:
+            log("DEBUG", "ATR not initialized; skipping recent high check")
+            return False
+
+        if len(self.recent_highs) < RECENT_HIGH_LOOKBACK:
+            log("DEBUG", "Not enough recent highs; skipping recent high check")
+            return False
+
+        rolling_high = max(self.recent_highs)
+        buffer = self.atr_value * HIGH_BUFFER_ATR_MULT
+
+        if entry_price >= (rolling_high - buffer):
+            log("RISK", "Entry blocked -> Too close to dynamic rolling high")
+            return True
+
+        return False
 
     def update_loss_cooldown(self, prev_loss_count):
         """
@@ -280,7 +367,7 @@ class ATMScalpingBot:
                 if (
                     exchange == OPT_EXCH and
                     qty == QTY and
-                    symbol.startswith("NIFTY")
+                    symbol.startswith(UNDERLYING)
                 ):
                     self.symbol = symbol
                     self.entry_price = float(p["average_price"])
@@ -585,6 +672,9 @@ class ATMScalpingBot:
             else:
                 self.cached_direction = None
 
+            if self.symbol:
+                self.update_atr_incremental(self.symbol)
+
             log("DEBUG", f"EMA updated incrementally. Direction: {self.cached_direction}")
 
             return self.cached_direction, df
@@ -648,7 +738,7 @@ class ATMScalpingBot:
 
         direction, df = self.check_ema_state()
 
-        if direction is None or not self.nifty_ltp:
+        if direction is None or not self.underlying_ltp:
             log("DEBUG", "Entry skipped (no direction or missing index LTP)")
             return
         
@@ -660,9 +750,13 @@ class ATMScalpingBot:
         log("SIGNAL", f"EMA crossover detected -> {direction} signal")
 
         expiry = self.get_expiry()
-        strike = self.atm_strike(self.nifty_ltp)
-        self.symbol = f"NIFTY{expiry}{strike}{direction}"
+        strike = self.atm_strike(self.underlying_ltp)
+        self.symbol = f"{UNDERLYING}{expiry}{strike}{direction}"
         log("DEBUG", f"Selected option symbol: {self.symbol}")
+
+        # Initialize ATR if needed for this symbol
+        if not self.atr_initialized or self.symbol != self.atr_symbol:
+            self.initialize_atr(self.symbol)
 
         q = self.client.quotes(symbol=self.symbol, exchange=OPT_EXCH)["data"]
 
@@ -679,7 +773,7 @@ class ATMScalpingBot:
         if self.is_near_recent_high(self.symbol, self.entry_price):
             return
 
-        log("ENTRY", f"Placing entry -> {self.symbol} @ {self.entry_price} (Nifty LTP: {self.nifty_ltp})")
+        log("ENTRY", f"Placing entry -> {self.symbol} @ {self.entry_price} ({UNDERLYING} LTP: {self.underlying_ltp})")
 
         resp = self.client.placeorder(
             strategy=STRATEGY,
@@ -798,8 +892,8 @@ class ATMScalpingBot:
         # log("DEBUG", f"LTP Update -> {symbol}: {ltp}")
 
         if symbol == UNDERLYING:
-            self.nifty_ltp = ltp
-            # log("DEBUG", f"Index LTP update: {self.nifty_ltp}")
+            self.underlying_ltp = ltp
+            # log("DEBUG", f"Index LTP update: {self.underlying_ltp}")
             return
 
         if not self.entry_filled or self.exit_in_progress:
