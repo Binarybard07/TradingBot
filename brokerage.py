@@ -251,4 +251,8 @@ def process_trades(input_csv, output_csv):
 # ==============================
 
 if __name__ == "__main__":
-    process_trades("tradebook_2026-02-11.csv", "output_with_charges.csv")
+
+    input_csv = "C:\\Users\\Jenish\\Desktop\\Trading Bot\\TradeBooks\\tradebook_2026-02-11.csv"
+    output_csv = f"{input_csv.split('.')[0]}_with_charges.csv"
+
+    process_trades(input_csv=input_csv, output_csv=output_csv)

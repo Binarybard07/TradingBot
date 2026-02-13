@@ -267,7 +267,6 @@ class ATMScalpingBot:
         buffer = self.atr_value * HIGH_BUFFER_ATR_MULT
 
         if entry_price >= (rolling_high - buffer):
-            log("RISK", "Entry blocked -> Too close to dynamic rolling high")
             return True
 
         return False
@@ -715,48 +714,47 @@ class ATMScalpingBot:
 
         self.refresh_loss_cache()
 
-        if self.cached_loss_count >= MAX_LOSSES or self.position_live:
-            log("DEBUG", "Entry skipped (risk limit or position already live)")
+        direction, df = self.check_ema_state()
+        
+        if direction is None or not self.underlying_ltp:
+            log("DEBUG", "Entry skipped (no direction or missing index LTP)")
+            return
+
+        log("SIGNAL", f"EMA state detected -> {direction} signal")
+        
+        # ---- Hard Risk First ----
+        if self.position_live:
+            return
+
+        if self.cached_loss_count >= MAX_LOSSES:
+            log("RISK", "Daily loss limit reached")
             return
         
+        now = time.time()
+
         # Enforce LOSS cooldown
         if self.last_loss_time:
-            elapsed = time.time() - self.last_loss_time
-            if elapsed < LOSS_COOLDOWN:
-                mins = int((LOSS_COOLDOWN - elapsed) / 60)
+            if now - self.last_loss_time < LOSS_COOLDOWN:
+                mins = int((LOSS_COOLDOWN - (now - self.last_loss_time)) / 60)
                 log("RISK", f"Loss cooldown active ({mins} min remaining)")
-                time.sleep(60)  # brief sleep to avoid log spamming
                 return
 
         # Enforce trade cooldown
         if self.last_exit_time:
-            elapsed = time.time() - self.last_exit_time
-            if elapsed < TRADE_COOLDOWN:
-                log("DEBUG", f"Cooldown active ({int(TRADE_COOLDOWN - elapsed)}s remaining)")
-                time.sleep(5)  # brief sleep to avoid log spamming
+            if now - self.last_exit_time < TRADE_COOLDOWN:
+                log("RISK", f"Cooldown active ({int(TRADE_COOLDOWN - (now - self.last_exit_time))}s remaining)")
                 return
-
-        direction, df = self.check_ema_state()
-
-        if direction is None or not self.underlying_ltp:
-            log("DEBUG", "Entry skipped (no direction or missing index LTP)")
-            return
         
-        # Confirm previous candle color
-        if direction and not self.confirm_prev_candle_color(direction, df):
+        # ---- Candle Confirmation ----
+        if not self.confirm_prev_candle_color(direction, df):
             log("DEBUG", "Entry skipped (previous candle color mismatch)")
             return
 
-        log("SIGNAL", f"EMA crossover detected -> {direction} signal")
-
+        # ---- Now compute symbol ----
         expiry = self.get_expiry()
         strike = self.atm_strike(self.underlying_ltp)
         self.symbol = f"{UNDERLYING}{expiry}{strike}{direction}"
         log("DEBUG", f"Selected option symbol: {self.symbol}")
-
-        # Initialize ATR if needed for this symbol
-        if not self.atr_initialized or self.symbol != self.atr_symbol:
-            self.initialize_atr(self.symbol)
 
         q = self.client.quotes(symbol=self.symbol, exchange=OPT_EXCH)["data"]
 
@@ -769,8 +767,13 @@ class ATMScalpingBot:
 
         self.entry_price = entry_price
 
+        # Initialize ATR if needed for this symbol
+        if not self.atr_initialized or self.symbol != self.atr_symbol:
+            self.initialize_atr(self.symbol)
+
         # Block trade if near recent high
-        if self.is_near_recent_high(self.symbol, self.entry_price):
+        if self.is_near_recent_high(self.entry_price):
+            log("RISK", "Entry blocked -> Too close to dynamic rolling high")
             return
 
         log("ENTRY", f"Placing entry -> {self.symbol} @ {self.entry_price} ({UNDERLYING} LTP: {self.underlying_ltp})")
