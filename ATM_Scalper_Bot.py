@@ -91,6 +91,7 @@ class ATMScalpingBot:
         self.slow_ema = None
         self.cached_direction = None
         self.ema_initialized = False
+        self.last_completed_candle = None
 
         # ATR state
         self.atr_value = None
@@ -513,7 +514,7 @@ class ATMScalpingBot:
 
         return price
 
-    def confirm_prev_candle_color(self, direction, df):
+    def confirm_prev_candle_color(self, direction):
         """
         Reverse candle logic (pullback confirmation):
 
@@ -521,11 +522,10 @@ class ATMScalpingBot:
         PE -> previous candle must be GREEN
         """
 
-        if df is None or len(df) < 1:
-            log("ERROR", "Previous candle color check skipped (no data)")
+        if self.last_completed_candle is None:
             return False
 
-        prev_candle = df.iloc[-1]  # last completed candle
+        prev_candle = self.last_completed_candle
 
         is_green = prev_candle["close"] > prev_candle["open"]
         is_red = prev_candle["close"] < prev_candle["open"]
@@ -610,14 +610,14 @@ class ATMScalpingBot:
 
             # Not a new candle → return cached direction
             if self.last_processed_minute == current_minute:
-                return self.cached_direction, None
+                return self.cached_direction
 
             # If EMA not initialized → initialize
             if not self.ema_initialized:
                 log("DEBUG", "EMA not initialized; initializing now")
                 if not self.initialize_ema():
                     log("ERROR", "EMA initialization failed during check; returning None")
-                    return None, None
+                    return None
 
             # New minute detected
             self.last_processed_minute = current_minute
@@ -633,15 +633,18 @@ class ATMScalpingBot:
 
             if not isinstance(resp, pd.DataFrame) or resp.empty:
                 log("ERROR", "EMA incremental update failed: No historical data")
-                return None, None
+                return None
 
             df = pd.DataFrame(resp)
 
             if len(df) < 1:
                 log("ERROR", "EMA incremental update failed: No completed candles")
-                return None, None
+                return None
 
-            latest_close = float(df["close"].iloc[-1])
+            latest_candle = df.iloc[-1]
+            self.last_completed_candle = latest_candle
+
+            latest_close = float(latest_candle["close"])
 
             # ---- Incremental EMA Update ----
             self.fast_ema = kand.ema_inc(
@@ -668,11 +671,11 @@ class ATMScalpingBot:
 
             log("DEBUG", f"EMA updated incrementally. Direction: {self.cached_direction}")
 
-            return self.cached_direction, df
+            return self.cached_direction
 
         except Exception as e:
             log("ERROR", f"EMA incremental update failed: {e}")
-            return None, None
+            return None
 
     # ==========================================================================
     # ENTRY FILL
@@ -706,7 +709,7 @@ class ATMScalpingBot:
 
         self.refresh_loss_cache()
 
-        direction, df = self.check_ema_state()
+        direction = self.check_ema_state()
         
         if direction is None or not self.underlying_ltp:
             log("ERROR", "Entry skipped (no direction or missing index LTP)")
@@ -738,7 +741,7 @@ class ATMScalpingBot:
                 return
         
         # ---- Candle Confirmation ----
-        if not self.confirm_prev_candle_color(direction, df):
+        if not self.confirm_prev_candle_color(direction):
             log("DEBUG", "Entry skipped (previous candle color mismatch)")
             return
 
