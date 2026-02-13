@@ -167,8 +167,6 @@ class ATMScalpingBot:
                 log("ERROR", f"ATR initialization failed for {symbol}: Not enough data")
                 return False
 
-            df = df.iloc[:-1]  # completed candles only
-
             high = df["high"].astype(float).to_numpy(dtype=np.float64)
             low = df["low"].astype(float).to_numpy(dtype=np.float64)
             close = df["close"].astype(float).to_numpy(dtype=np.float64)
@@ -220,7 +218,6 @@ class ATMScalpingBot:
                 return
 
             df = pd.DataFrame(resp)
-            df = df.iloc[:-1]  # completed candles only
 
             if len(df) < 1:
                 log("ERROR", f"ATR incremental update skipped for {symbol}: Not enough data")
@@ -256,11 +253,11 @@ class ATMScalpingBot:
         """
 
         if not self.atr_initialized:
-            log("DEBUG", "ATR not initialized; skipping recent high check")
+            log("ERROR", "ATR not initialized; skipping recent high check")
             return False
 
         if len(self.recent_highs) < RECENT_HIGH_LOOKBACK:
-            log("DEBUG", "Not enough recent highs; skipping recent high check")
+            log("ERROR", "Not enough recent highs; skipping recent high check")
             return False
 
         rolling_high = max(self.recent_highs)
@@ -323,7 +320,7 @@ class ATMScalpingBot:
         Returns True if filled, False otherwise.
         """
         if not self.tp_order_id or not self.position_live:
-            log("DEBUG", "TP check skipped (no TP order or no live position)")
+            log("ERROR", "TP check skipped (no TP order or no live position)")
             return False
 
         try:
@@ -525,7 +522,7 @@ class ATMScalpingBot:
         """
 
         if df is None or len(df) < 1:
-            log("DEBUG", "Previous candle color check skipped (no data)")
+            log("ERROR", "Previous candle color check skipped (no data)")
             return False
 
         prev_candle = df.iloc[-1]  # last completed candle
@@ -571,8 +568,6 @@ class ATMScalpingBot:
 
             if len(df) < SLOW_EMA_PERIOD + 5:
                 return False
-
-            df = df.iloc[:-1]  # completed candles only
 
             log("DEBUG", f"DF in initialization after dropping last candle: {df}")
 
@@ -641,9 +636,6 @@ class ATMScalpingBot:
                 return None, None
 
             df = pd.DataFrame(resp)
-
-            # Completed candle only
-            df = df.iloc[:-1]
 
             if len(df) < 1:
                 log("ERROR", "EMA incremental update failed: No completed candles")
@@ -717,7 +709,7 @@ class ATMScalpingBot:
         direction, df = self.check_ema_state()
         
         if direction is None or not self.underlying_ltp:
-            log("DEBUG", "Entry skipped (no direction or missing index LTP)")
+            log("ERROR", "Entry skipped (no direction or missing index LTP)")
             return
         
         # ---- Hard Risk First ----
