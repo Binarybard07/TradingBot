@@ -557,7 +557,7 @@ class ATMScalpingBot:
                 symbol=UNDERLYING,
                 exchange=IDX_EXCH,
                 interval="1m",
-                start_date=(datetime.now() - timedelta(minutes=600)).strftime("%Y-%m-%d"),
+                start_date=(datetime.now() - timedelta(minutes=60)).strftime("%Y-%m-%d"),
                 end_date=datetime.now().strftime("%Y-%m-%d")
             )
 
@@ -719,8 +719,6 @@ class ATMScalpingBot:
         if direction is None or not self.underlying_ltp:
             log("DEBUG", "Entry skipped (no direction or missing index LTP)")
             return
-
-        log("SIGNAL", f"EMA state detected -> {direction} signal")
         
         # ---- Hard Risk First ----
         if self.position_live:
@@ -730,6 +728,8 @@ class ATMScalpingBot:
             log("RISK", "Daily loss limit reached")
             return
         
+        log("SIGNAL", f"EMA state detected -> {direction} signal")
+
         now = time.time()
 
         # Enforce LOSS cooldown
