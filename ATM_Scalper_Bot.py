@@ -887,17 +887,18 @@ class ATMScalpingBot:
         symbol = data.get("symbol")
         ltp = data.get("data", {}).get("ltp")
 
-        # log("DEBUG", f"LTP Update -> {symbol}: {ltp}")
+        log("DEBUG", f"LTP Update -> {symbol}: {ltp}")
 
         if symbol == UNDERLYING:
             self.underlying_ltp = ltp
-            # log("DEBUG", f"Index LTP update: {self.underlying_ltp}")
+            log("DEBUG", f"Index LTP update: {self.underlying_ltp}")
             return
 
         if not self.entry_filled or self.exit_in_progress:
             return
 
         if symbol == self.symbol:
+            log("DEBUG", f"Option LTP update: {symbol} @ {ltp}")
             if ltp <= self.stoploss_price:
                 log("INFO", f"Stoploss condition met: LTP {ltp} <= SL {self.stoploss_price}")
                 self.place_exit("STOPLOSS HIT")
