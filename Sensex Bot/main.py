@@ -1,38 +1,10 @@
 # =============================================================================
-# SENSEX DATA ENGINE — STRATEGY VERSION (IMPROVED)
-# =============================================================================
-#
-# INCLUDED FIXES:
-# ----------------
-#
-# 1. Thread-safe dataframe access using locks
-# 2. Faster dataframe append using .loc[]
-# 3. Safe dataframe copying
-# 4. Missing candle handling (flat candles)
-# 5. Session reset support
-# 6. Exchange timestamp support
-# 7. Feature-ready architecture
-#
-# PURPOSE:
-# --------
-# This engine is ONLY for:
-# - realtime streaming
-# - 1-second aggregation
-# - clean rolling data
-# - strategy computation
-#
-# NO:
-# ----
-# - visualization
-# - storage
-# - execution
-#
+# SENSEX MEAN REVERSION STRATEGY
 # =============================================================================
 
 import os
 import time
 import threading
-from flask.cli import F
 import numpy as np
 
 from datetime import datetime
