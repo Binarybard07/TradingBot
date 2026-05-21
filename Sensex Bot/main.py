@@ -1,0 +1,1536 @@
+# =============================================================================
+# SENSEX DATA ENGINE — STRATEGY VERSION (IMPROVED)
+# =============================================================================
+#
+# INCLUDED FIXES:
+# ----------------
+#
+# 1. Thread-safe dataframe access using locks
+# 2. Faster dataframe append using .loc[]
+# 3. Safe dataframe copying
+# 4. Missing candle handling (flat candles)
+# 5. Session reset support
+# 6. Exchange timestamp support
+# 7. Feature-ready architecture
+#
+# PURPOSE:
+# --------
+# This engine is ONLY for:
+# - realtime streaming
+# - 1-second aggregation
+# - clean rolling data
+# - strategy computation
+#
+# NO:
+# ----
+# - visualization
+# - storage
+# - execution
+#
+# =============================================================================
+
+import os
+import time
+import threading
+from flask.cli import F
+import numpy as np
+
+from datetime import datetime
+
+import pandas as pd
+
+from dotenv import load_dotenv
+
+from openalgo import api
+
+# =============================================================================
+# ENV
+# =============================================================================
+
+load_dotenv()
+
+# =============================================================================
+# CONFIG
+# =============================================================================
+
+API_KEY = os.getenv("OPENALGO_API_KEY")
+
+HOST = os.getenv(
+    "OPENALGO_HOST",
+    "http://127.0.0.1:5000"
+)
+
+WS_URL = os.getenv(
+    "OPENALGO_WS_URL",
+    "ws://127.0.0.1:8765"
+)
+
+# =============================================================================
+# SYMBOLS
+# =============================================================================
+
+INDEX_EXCHANGE = "BSE_INDEX"
+
+OPTION_EXCHANGE = "BFO"
+
+INDEX_SYMBOL = "SENSEX"
+
+EXPIRY = "27MAY26"
+
+# =============================================================================
+# SETTINGS
+# =============================================================================
+STRATEGY = "SENSEX_MEAN_REVERSION"
+MAX_ROWS = 5000
+
+# =============================================================================
+# STRATEGY 
+# =============================================================================
+
+import time
+import numpy as np
+import pandas as pd
+
+
+class Strategy:
+
+    def __init__(self, engine):
+
+        self.engine = engine
+
+        # ==========================================================
+        # REGIME
+        # ==========================================================
+
+        self.regime = "UNKNOWN"
+
+        self.slope = None
+
+        self.rv_short = None
+
+        self.rv_long = None
+
+        # ==========================================================
+        # PARAMETERS
+        # ==========================================================
+
+        self.Z_WINDOW = 30
+
+        self.Z_THRESHOLD = -2.0
+
+        self.SLOPE_THRESHOLD = 0.5
+
+        self.RV_MULTIPLIER = 1.5
+
+        self.TP_POINTS = 5
+
+        self.SL_POINTS = 15
+
+        self.TIME_EXIT_SECONDS = 300
+
+        # ==================================================
+        # EXECUTION
+        # ==================================================
+
+        self.ENTRY_TIMEOUT_SECONDS = 15
+
+        self.TP_POINTS = 5
+
+        self.SL_POINTS = 15
+
+        self.TIME_EXIT_SECONDS = 60
+
+        self.ORDER_QTY = 100
+
+        # ==================================================
+        # DAILY RISK
+        # ==================================================
+
+        self.DAILY_PROFIT_TARGET = 3000
+
+        self.DAILY_LOSS_LIMIT = -2000
+
+        # ==================================================
+        # STATE MACHINE
+        # ==================================================
+
+        self.state = "NO_POSITION"
+
+        self.allow_entries = True
+
+        self.current_symbol = None
+
+        self.entry_order_id = None
+
+        self.tp_order_id = None
+
+        self.exit_order_id = None
+
+        self.entry_price = None
+
+        self.entry_time = None
+
+        self.daily_pnl = 0
+
+        self.last_regime = None
+
+        self.position_symbol = None
+
+    def reset_trade_state(self):
+
+        self.entry_order_id = None
+
+        self.tp_order_id = None
+
+        self.exit_order_id = None
+
+        self.current_symbol = None
+
+        self.position_symbol = None
+
+        self.entry_price = None
+
+        self.entry_time = None
+
+        self.state = "NO_POSITION"
+
+    def place_entry_order(self, option_type):
+
+        if self.state != "NO_POSITION":
+            return
+
+        if option_type == "CE":
+
+            symbol = self.engine.current_ce_symbol
+
+            df = self.engine.get_ce_df()
+
+        else:
+
+            symbol = self.engine.current_pe_symbol
+
+            df = self.engine.get_pe_df()
+
+        if len(df) == 0:
+            return
+
+        entry_price = float(
+            df.iloc[-1]["best_ask"]
+        )
+
+        try:
+
+            resp = self.engine.client.placeorder(
+
+                strategy=STRATEGY,
+
+                symbol=symbol,
+
+                exchange=OPTION_EXCHANGE,
+
+                action="BUY",
+
+                quantity=self.ORDER_QTY,
+
+                price_type="LIMIT",
+
+                price=entry_price,
+
+                product="MIS"
+            )
+
+            if resp.get("status") != "success":
+
+                print(f"[ENTRY FAILED] {resp}")
+
+                return
+
+            self.entry_order_id = resp["orderid"]
+
+            self.current_symbol = option_type
+
+            self.position_symbol = symbol
+
+            self.entry_request_time = time.time()
+
+            self.state = "ENTRY_PENDING"
+
+            print(
+                f"[ENTRY SENT] "
+                f"{symbol} "
+                f"@ {entry_price}"
+            )
+
+        except Exception as e:
+
+            print(f"[ENTRY ERROR] {e}")
+
+    def monitor_entry(self):
+
+        if self.state != "ENTRY_PENDING":
+            return
+
+        try:
+
+            resp = self.engine.client.orderstatus(
+
+                order_id=self.entry_order_id,
+
+                strategy=STRATEGY
+            )
+
+            if resp.get("status") != "success":
+                return
+
+            status = (
+                resp["data"]["order_status"]
+                .lower()
+            )
+
+            if status == "complete":
+
+                self.entry_price = float(
+                    resp["data"]["average_price"]
+                )
+
+                self.entry_time = time.time()
+
+                success = self.place_tp_order()
+
+                if not success:
+                    self.market_exit()
+                    return
+
+                self.state = "POSITION_OPEN"
+
+                self.engine.freeze_atm = True
+
+                print(
+                    f"[FILLED] "
+                    f"{self.current_symbol} "
+                    f"@ {self.entry_price}"
+                )
+
+                return
+
+            elapsed = (
+
+                time.time()
+                - self.entry_request_time
+
+            )
+
+            if elapsed > self.ENTRY_TIMEOUT_SECONDS:
+
+                self.engine.client.cancelorder(
+
+                    order_id=self.entry_order_id,
+
+                    strategy=STRATEGY
+                )
+
+                print(
+                    "[ENTRY TIMEOUT]"
+                )
+
+                self.engine.freeze_atm = False
+
+                self.reset_trade_state()
+
+        except Exception as e:
+
+            print(
+                f"[ENTRY MONITOR ERROR] {e}"
+            )
+
+    def place_tp_order(self):
+
+        if self.current_symbol == "CE":
+
+            symbol=self.position_symbol
+
+        else:
+
+            symbol=self.position_symbol
+
+        target_price = (
+
+            self.entry_price
+            + self.TP_POINTS
+
+        )
+
+        try:
+
+            resp = self.engine.client.placeorder(
+
+                strategy=STRATEGY,
+
+                symbol=symbol,
+
+                exchange=OPTION_EXCHANGE,
+
+                action="SELL",
+
+                quantity=self.ORDER_QTY,
+
+                price_type="LIMIT",
+
+                price=target_price,
+
+                product="MIS"
+            )
+
+            if resp.get("status") != "success":
+
+                print(
+                    f"[TP FAILED] {resp}"
+                )
+
+                return False
+
+            self.tp_order_id = resp["orderid"]
+
+            print(
+                f"[TP PLACED] "
+                f"{target_price}"
+            )
+
+            return True
+
+        except Exception as e:
+
+            print(
+                f"[TP ERROR] {e}"
+            )
+
+            return False
+
+    def market_exit(self):
+
+        if self.current_symbol == "CE":
+
+            symbol=self.position_symbol
+
+        else:
+
+            symbol=self.position_symbol
+
+        try:
+
+            resp = self.engine.client.placeorder(
+
+                strategy=STRATEGY,
+
+                symbol=symbol,
+
+                exchange=OPTION_EXCHANGE,
+
+                action="SELL",
+
+                quantity=self.ORDER_QTY,
+
+                price_type="MARKET",
+
+                product="MIS"
+            )
+
+            if resp.get("status") != "success":
+
+                print(
+                    f"[EXIT FAILED] {resp}"
+                )
+
+                return
+
+            self.exit_order_id = resp["orderid"]
+
+            self.state = "EXIT_PENDING"
+
+            print(
+                "[MARKET EXIT SENT]"
+            )
+
+        except Exception as e:
+
+            print(
+                f"[EXIT ERROR] {e}"
+            )
+
+    def monitor_exit(self):
+
+        if self.state != "EXIT_PENDING":
+            return
+
+        try:
+
+            resp = self.engine.client.orderstatus(
+
+                order_id=self.exit_order_id,
+
+                strategy=STRATEGY
+            )
+
+            if resp.get("status") != "success":
+                return
+
+            status = (
+
+                resp["data"]["order_status"]
+                .lower()
+
+            )
+
+            if status == "complete":
+
+                self.engine.freeze_atm = False
+
+                print(
+                    "[POSITION CLOSED]"
+                )
+
+                self.reset_trade_state()
+
+        except Exception as e:
+
+            print(
+                f"[EXIT MONITOR ERROR] {e}"
+            )
+
+    def monitor_position(self):
+
+        if self.state != "POSITION_OPEN":
+            return
+
+        try:
+
+            # --------------------
+            # TP FILLED ?
+            # --------------------
+
+            resp = self.engine.client.orderstatus(
+
+                order_id=self.tp_order_id,
+
+                strategy=STRATEGY
+            )
+
+            if resp.get("status") == "success":
+
+                status = (
+
+                    resp["data"]["order_status"]
+                    .lower()
+
+                )
+
+                if status == "complete":
+
+                    self.engine.freeze_atm = False
+
+                    print(
+                        "[TP HIT]"
+                    )
+
+                    self.reset_trade_state()
+
+                    return
+
+            # --------------------
+            # LTP
+            # --------------------
+
+            ltp = self.get_latest_ltp(
+                self.current_symbol
+            )
+
+            if ltp is None:
+                return
+
+            # --------------------
+            # SL
+            # --------------------
+
+            stop_price = (
+
+                self.entry_price
+                - self.SL_POINTS
+
+            )
+
+            if ltp <= stop_price:
+
+                print(
+                    "[SL HIT]"
+                )
+
+                self.engine.client.cancelorder(
+
+                    order_id=self.tp_order_id,
+
+                    strategy=STRATEGY
+                )
+
+                self.market_exit()
+
+                return
+
+            # --------------------
+            # TIME EXIT
+            # --------------------
+
+            holding_time = (
+
+                time.time()
+                - self.entry_time
+
+            )
+
+            if (
+
+                holding_time
+                > self.TIME_EXIT_SECONDS
+
+            ):
+
+                print(
+                    "[TIME EXIT]"
+                )
+
+                self.engine.client.cancelorder(
+
+                    order_id=self.tp_order_id,
+
+                    strategy=STRATEGY
+                )
+
+                self.market_exit()
+
+        except Exception as e:
+
+            print(
+                f"[POSITION ERROR] {e}"
+            )
+
+    def get_latest_ltp(self, symbol):
+
+        if symbol == "CE":
+
+            df = self.engine.get_ce_df()
+
+        else:
+
+            df = self.engine.get_pe_df()
+
+        if len(df) == 0:
+
+            return None
+
+        return float(
+            df.iloc[-1]["ltp_close"]
+        )
+
+    # ==============================================================
+    # REGIME DETECTION
+    # ==============================================================
+    
+    def detect_regime(self):
+
+        df = self.engine.get_index_df()
+
+        if len(df) < 60:
+
+            return
+
+        closes = df["close"]
+
+        returns = closes.pct_change()
+
+        self.rv_short = returns.tail(10).std()
+
+        self.rv_long = returns.tail(60).std()
+
+        if pd.isna(self.rv_short) or pd.isna(self.rv_long):
+            return
+
+        x = np.arange(30)
+
+        y = closes.tail(30).values
+
+        self.slope = np.polyfit(
+            x,
+            y,
+            1
+        )[0]
+
+        if (
+
+            abs(self.slope)
+            < self.SLOPE_THRESHOLD
+
+            and
+
+            self.rv_short
+            < self.rv_long * self.RV_MULTIPLIER
+
+        ):
+
+            self.regime = "RANGE"
+
+        else:
+
+            self.regime = "TREND"
+
+        if self.regime != self.last_regime:
+
+            print(
+                f"[REGIME] {self.regime} | "
+                f"Slope: {self.slope:.4f} | "
+                f"RV Short: {self.rv_short:.6f} | "
+                f"RV Long: {self.rv_long:.6f}"
+            )
+
+            self.last_regime = self.regime
+
+    # ==============================================================
+    # Z SCORE
+    # ==============================================================
+
+    def compute_zscore(self, option_df):
+
+        if len(option_df) < self.Z_WINDOW:
+
+            return None
+
+        prices = option_df["mid_close"]
+
+        rolling_mean = (
+            prices
+            .rolling(self.Z_WINDOW)
+            .mean()
+        )
+
+        rolling_std = (
+            prices
+            .rolling(self.Z_WINDOW)
+            .std()
+        )
+
+        mean = rolling_mean.iloc[-1]
+
+        std = rolling_std.iloc[-1]
+
+        if pd.isna(std):
+
+            return None
+
+        if std == 0:
+
+            return None
+
+        current_price = prices.iloc[-1]
+
+        z = (
+            current_price
+            - mean
+        ) / std
+
+        return float(z)
+
+    # ==============================================================
+    # LONG CE SIGNAL
+    # ==============================================================
+
+    def evaluate_ce(self):
+
+        ce_df = self.engine.get_ce_df()
+
+        zscore = self.compute_zscore(
+            ce_df
+        )
+
+        if zscore is None:
+
+            return
+
+        if zscore < self.Z_THRESHOLD:
+
+            self.place_entry_order("CE")
+
+    # ==============================================================
+    # LONG PE SIGNAL
+    # ==============================================================
+
+    def evaluate_pe(self):
+
+        pe_df = self.engine.get_pe_df()
+
+        zscore = self.compute_zscore(
+            pe_df
+        )
+
+        if zscore is None:
+
+            return
+
+        if zscore < self.Z_THRESHOLD:
+
+            self.place_entry_order("PE")
+
+
+    # ==============================================================
+    # MAIN STRATEGY LOOP
+    # ==============================================================
+
+    def strategy_loop(self):
+
+        while not self.engine.stop_event.is_set():
+
+            try:
+
+                self.detect_regime()
+
+                if self.state == "ENTRY_PENDING":
+
+                    self.monitor_entry()
+
+                elif self.state == "POSITION_OPEN":
+
+                    self.monitor_position()
+
+                elif self.state == "EXIT_PENDING":
+
+                    self.monitor_exit()
+
+                elif (
+
+                    self.state == "NO_POSITION"
+
+                    and self.allow_entries
+
+                    and self.regime == "RANGE"
+
+                ):
+
+                    self.evaluate_ce()
+
+                    self.evaluate_pe()
+
+            except Exception as e:
+
+                print(
+                    f"[STRATEGY ERROR] {e}"
+                )
+
+            time.sleep(1)
+
+
+# =============================================================================
+# ENGINE
+# =============================================================================
+
+class MarketDataEngine:
+
+    def __init__(self):
+
+        # =====================================================================
+        # OPENALGO CLIENT
+        # =====================================================================
+
+        self.client = api(
+            api_key=API_KEY,
+            host=HOST,
+            ws_url=WS_URL
+        )
+
+        # =====================================================================
+        # THREAD CONTROL
+        # =====================================================================
+
+        self.stop_event = threading.Event()
+
+        self.lock = threading.Lock()
+
+        # =====================================================================
+        # CLOCK
+        # =====================================================================
+
+        self.current_second = None
+
+        self.current_date = datetime.now().date()
+
+        # =====================================================================
+        # RAW TICK BUFFERS
+        # =====================================================================
+
+        self.index_ticks = []
+
+        self.ce_ticks = []
+
+        self.pe_ticks = []
+
+        # =====================================================================
+        # PREVIOUS CLOSES
+        # =====================================================================
+
+        self.prev_index_close = None
+
+        self.prev_ce_close = None
+
+        self.prev_pe_close = None
+
+        # =====================================================================
+        # INDEX DATAFRAME
+        # =====================================================================
+
+        self.index_df = pd.DataFrame(columns=[
+
+            "timestamp",
+
+            "open",
+            "high",
+            "low",
+            "close"
+        ])
+
+        # =====================================================================
+        # OPTION DATAFRAME
+        # =====================================================================
+
+        option_columns = [
+
+            "timestamp",
+
+            "mid_open",
+            "mid_high",
+            "mid_low",
+            "mid_close",
+
+            "spread_avg",
+
+            "best_bid",
+            "best_ask",
+
+            "best_bid_qty",
+            "best_ask_qty",
+
+            "ltp_close",
+
+            "tick_count"
+        ]
+
+        self.ce_df = pd.DataFrame(columns=option_columns)
+
+        self.pe_df = pd.DataFrame(columns=option_columns)
+
+        self.latest_index_price = None
+
+        self.current_atm = None
+
+        self.current_ce_symbol = None
+        self.current_pe_symbol = None
+
+        self.freeze_atm = False
+
+    # =========================================================================
+    # START ENGINE
+    # =========================================================================
+
+    def start(self):
+
+        print("[INFO] Connecting websocket...")
+
+        self.client.connect()
+
+        # =====================================================================
+        # INDEX STREAM
+        # =====================================================================
+
+        self.client.subscribe_ltp(
+
+            [
+                {
+                    "exchange": INDEX_EXCHANGE,
+                    "symbol": INDEX_SYMBOL
+                }
+            ],
+
+            on_data_received=self.on_tick
+        )
+
+        print("[INFO] Index subscribed")
+
+        # =====================================================================
+        # AGGREGATION THREAD
+        # =====================================================================
+
+        threading.Thread(
+            target=self.aggregation_loop,
+            daemon=True
+        ).start()
+
+        print("[INFO] Aggregation thread started")
+
+        # =====================================================================
+        # KEEP ALIVE
+        # =====================================================================
+
+        while not self.stop_event.is_set():
+
+            time.sleep(1)
+
+    # =========================================================================
+    # RESET SESSION
+    # =========================================================================
+
+    def reset_session(self):
+
+        print("[INFO] Resetting session")
+
+        with self.lock:
+
+            self.index_df = self.index_df.iloc[0:0]
+
+            self.ce_df = self.ce_df.iloc[0:0]
+
+            self.pe_df = self.pe_df.iloc[0:0]
+
+        self.index_ticks.clear()
+
+        self.ce_ticks.clear()
+
+        self.pe_ticks.clear()
+
+    # =========================================================================
+    # CALLBACK
+    # =========================================================================
+
+    def on_tick(self, message):
+
+        try:
+
+            symbol = message.get("symbol")
+
+            payload = message.get("data", {})
+
+            # =================================================================
+            # EXCHANGE TIMESTAMP
+            # =================================================================
+
+            exchange_ts = payload.get("timestamp")
+
+            timestamp = pd.to_datetime(exchange_ts)
+
+            # =================================================================
+            # SESSION ROLLOVER
+            # =================================================================
+
+            if timestamp.date() != self.current_date:
+
+                self.current_date = timestamp.date()
+
+                self.reset_session()
+
+            # =================================================================
+            # INDEX
+            # =================================================================
+
+            if symbol == INDEX_SYMBOL:
+
+                ltp = float(payload.get("ltp", 0))
+
+                tick = {
+
+                    "timestamp": timestamp,
+
+                    "ltp": ltp
+                }
+
+                self.index_ticks.append(tick)
+
+                return
+
+            # =================================================================
+            # OPTIONS
+            # =================================================================
+
+            depth = payload.get("depth", {})
+
+            bids = depth.get("buy", [])
+
+            asks = depth.get("sell", [])
+
+            if len(bids) == 0 or len(asks) == 0:
+                return
+
+            best_bid = float(bids[0]["price"])
+
+            best_ask = float(asks[0]["price"])
+
+            best_bid_qty = int(bids[0]["quantity"])
+
+            best_ask_qty = int(asks[0]["quantity"])
+
+            ltp = float(payload.get("ltp", 0))
+
+            # =================================================================
+            # MID PRICE
+            # =================================================================
+
+            mid = (best_bid + best_ask) / 2
+
+            spread = best_ask - best_bid
+
+            tick = {
+
+                "timestamp": timestamp,
+
+                "mid": mid,
+
+                "spread": spread,
+
+                "best_bid": best_bid,
+                "best_ask": best_ask,
+
+                "best_bid_qty": best_bid_qty,
+                "best_ask_qty": best_ask_qty,
+
+                "ltp": ltp
+            }
+
+            # print(f"[TICK] {symbol} | Mid: {mid} | Spread: {spread} | LTP: {ltp}")
+
+            if symbol == self.current_ce_symbol:
+
+                self.ce_ticks.append(tick)
+
+            elif symbol == self.current_pe_symbol:
+
+                self.pe_ticks.append(tick)
+
+        except Exception as e:
+
+            print(f"[ERROR] Tick Processing: {e}")
+
+    # =========================================================================
+    # AGGREGATION LOOP
+    # =========================================================================
+
+    def aggregation_loop(self):
+
+        while not self.stop_event.is_set():
+
+            now = datetime.now().replace(microsecond=0)
+
+            if self.current_second is None:
+
+                self.current_second = now
+
+            elif now > self.current_second:
+
+                self.aggregate_all()
+
+                self.current_second = now
+
+            time.sleep(0.05)
+
+    # =========================================================================
+    # AGGREGATE ALL
+    # =========================================================================
+
+    def aggregate_all(self):
+
+        self.update_atm_contracts()
+
+        self.aggregate_index()
+
+        self.aggregate_option(
+            self.ce_ticks,
+            "ce_df",
+            "CE"
+        )
+
+        self.aggregate_option(
+            self.pe_ticks,
+            "pe_df",
+            "PE"
+        )
+
+    # =========================================================================
+    # INDEX AGGREGATION
+    # =========================================================================
+
+    def aggregate_index(self):
+
+        # =====================================================================
+        # NO TICKS CASE
+        # =====================================================================
+
+        if len(self.index_ticks) == 0:
+
+            if self.prev_index_close is None:
+                return
+
+            row = {
+
+                "timestamp": self.current_second,
+
+                "open": self.prev_index_close,
+
+                "high": self.prev_index_close,
+
+                "low": self.prev_index_close,
+
+                "close": self.prev_index_close
+            }
+
+        else:
+
+            ticks = self.index_ticks.copy()
+
+            self.index_ticks.clear()
+
+            prices = [t["ltp"] for t in ticks]
+
+            row = {
+
+                "timestamp": self.current_second,
+
+                "open": prices[0],
+
+                "high": max(prices),
+
+                "low": min(prices),
+
+                "close": prices[-1]
+            }
+
+            self.prev_index_close = prices[-1]
+
+            self.latest_index_price = prices[-1]
+
+        with self.lock:
+
+            self.index_df.loc[len(self.index_df)] = row
+
+            self.index_df = self.index_df.iloc[-MAX_ROWS:]
+
+
+    # =========================================================================
+    # ATM CALCULATION
+    # =========================================================================
+
+    def calculate_atm(self):
+
+        if self.latest_index_price is None:
+            return None
+
+        new_atm = int(
+            round(self.latest_index_price / 100)
+        ) * 100
+
+        # First ATM initialization
+        if self.current_atm is None:
+            return new_atm
+
+        # Hysteresis: don't switch unless >50 points away
+        if abs(
+            self.latest_index_price
+            - self.current_atm
+        ) < 50:
+
+            return self.current_atm
+
+        return new_atm
+
+    # =========================================================================
+    # OPTION SYMBOL BUILDER 
+    # =========================================================================
+
+    def build_option_symbol(
+        self,
+        strike,
+        option_type
+    ):
+
+        return (
+            f"SENSEX{EXPIRY}"
+            f"{strike}"
+            f"{option_type}"
+        )
+
+    # =========================================================================
+    # UPDATE ATM CONTRACTS  
+    # =========================================================================
+
+    def update_atm_contracts(self):
+
+        if self.freeze_atm:
+            return
+
+        atm = self.calculate_atm()
+
+        if atm is None:
+            return
+
+        if self.current_atm is None:
+
+            self.current_atm = atm
+
+            self.current_ce_symbol = self.build_option_symbol(
+                atm,
+                "CE"
+            )
+
+            self.current_pe_symbol = self.build_option_symbol(
+                atm,
+                "PE"
+            )
+
+            self.client.subscribe_depth(
+                [
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": self.current_ce_symbol
+                    },
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": self.current_pe_symbol
+                    }
+                ],
+                on_data_received=self.on_tick
+            )
+
+            print(
+                f"[INITIAL ATM] "
+                f"{self.current_ce_symbol}"
+            )
+
+            return
+
+        if atm == self.current_atm:
+            return
+
+        print(
+            f"[ATM SWITCH] "
+            f"{self.current_atm} -> {atm}"
+        )
+
+        old_instruments = [
+
+            {
+                "exchange": OPTION_EXCHANGE,
+                "symbol": self.current_ce_symbol
+            },
+
+            {
+                "exchange": OPTION_EXCHANGE,
+                "symbol": self.current_pe_symbol
+            }
+        ]
+
+        self.client.unsubscribe_depth(
+            old_instruments
+        )
+
+        self.current_atm = atm
+
+        self.current_ce_symbol = (
+            self.build_option_symbol(
+                atm,
+                "CE"
+            )
+        )
+
+        self.current_pe_symbol = (
+            self.build_option_symbol(
+                atm,
+                "PE"
+            )
+        )
+
+        new_instruments = [
+
+            {
+                "exchange": OPTION_EXCHANGE,
+                "symbol": self.current_ce_symbol
+            },
+
+            {
+                "exchange": OPTION_EXCHANGE,
+                "symbol": self.current_pe_symbol
+            }
+        ]
+
+        self.client.subscribe_depth(
+            new_instruments,
+            on_data_received=self.on_tick
+        )
+
+        self.ce_ticks.clear()
+        self.pe_ticks.clear()
+
+        with self.lock:
+
+            self.ce_df = self.ce_df.iloc[0:0]
+
+            self.pe_df = self.pe_df.iloc[0:0]
+
+        print(
+            f"[NEW ATM] "
+            f"{self.current_ce_symbol}"
+        )
+
+    # =========================================================================
+    # OPTION AGGREGATION
+    # =========================================================================
+
+    def aggregate_option(
+        self,
+        tick_buffer,
+        df_name,
+        option_type
+    ):
+
+        # =====================================================================
+        # PREVIOUS CLOSE
+        # =====================================================================
+
+        prev_close_attr = (
+            "prev_ce_close"
+            if option_type == "CE"
+            else "prev_pe_close"
+        )
+
+        prev_close = getattr(
+            self,
+            prev_close_attr
+        )
+
+        # =====================================================================
+        # NO TICKS CASE
+        # =====================================================================
+
+        if len(tick_buffer) == 0:
+
+            if prev_close is None:
+                return
+
+            row = {
+
+                "timestamp": self.current_second,
+
+                "mid_open": prev_close,
+
+                "mid_high": prev_close,
+
+                "mid_low": prev_close,
+
+                "mid_close": prev_close,
+
+                "spread_avg": 0,
+
+                "best_bid": prev_close,
+
+                "best_ask": prev_close,
+
+                "best_bid_qty": 0,
+
+                "best_ask_qty": 0,
+
+                "ltp_close": prev_close,
+
+                "tick_count": 0
+            }
+
+        else:
+
+            ticks = tick_buffer.copy()
+
+            tick_buffer.clear()
+
+            mids = [t["mid"] for t in ticks]
+
+            spreads = [t["spread"] for t in ticks]
+
+            row = {
+
+                "timestamp": self.current_second,
+
+                "mid_open": mids[0],
+
+                "mid_high": max(mids),
+
+                "mid_low": min(mids),
+
+                "mid_close": mids[-1],
+
+                "spread_avg": sum(spreads) / len(spreads),
+
+                "best_bid": ticks[-1]["best_bid"],
+
+                "best_ask": ticks[-1]["best_ask"],
+
+                "best_bid_qty": ticks[-1]["best_bid_qty"],
+
+                "best_ask_qty": ticks[-1]["best_ask_qty"],
+
+                "ltp_close": ticks[-1]["ltp"],
+
+                "tick_count": len(ticks)
+            }
+
+            setattr(
+                self,
+                prev_close_attr,
+                mids[-1]
+            )
+
+        with self.lock:
+
+            current_df = getattr(self, df_name)
+
+            current_df.loc[len(current_df)] = row
+
+            current_df = current_df.iloc[-MAX_ROWS:]
+
+            setattr(self, df_name, current_df)
+
+    # =========================================================================
+    # SAFE DATA ACCESS
+    # =========================================================================
+
+    def get_index_df(self):
+
+        with self.lock:
+
+            return self.index_df.copy()
+
+    def get_ce_df(self):
+
+        with self.lock:
+
+            return self.ce_df.copy()
+
+    def get_pe_df(self):
+
+        with self.lock:
+
+            return self.pe_df.copy()
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+if __name__ == "__main__":
+
+    engine = MarketDataEngine()
+
+    threading.Thread(
+        target=engine.start,
+        daemon=True
+    ).start()
+
+    strategy = Strategy(engine)
+
+    strategy.strategy_loop()

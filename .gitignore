@@ -4,3 +4,5 @@
 *ATM_Scalper.py
 *.csv
 *.json
+*.parquet
+*Resources

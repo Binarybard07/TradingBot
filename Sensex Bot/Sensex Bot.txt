@@ -1,0 +1,5 @@
+Sensex Bot
+
+Hypothesis - The price of sensex option contracts is very volatile and there is always a +-3/+-5 movement irrespective of index movement. This is just an observation, need to test it. So idea is to capitalize this volatile nature of senxsex option contracts.
+
+Ornstein-Uhlenbeck process
