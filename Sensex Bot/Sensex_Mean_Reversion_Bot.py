@@ -136,6 +136,10 @@ class Strategy:
 
         self.stop_price = None
 
+        self.target_price = None
+
+        self.exit_deadline = None
+
         self.entry_time = None
 
         self.daily_pnl = 0
@@ -259,6 +263,12 @@ class Strategy:
 
             if status == "complete":
 
+                self.entry_time = time.time()
+                self.entry_price = float(resp["data"]["average_price"])
+                self.target_price = self.entry_price + self.TP_POINTS
+                self.stop_price = self.entry_price - self.SL_POINTS
+                self.exit_deadline = time.time() + self.TIME_EXIT_SECONDS
+                
                 self.state = "POSITION_OPEN"
                 
                 success = self.place_tp_order()
@@ -267,14 +277,6 @@ class Strategy:
                     self.market_exit()
                     self.state = "EXIT_PENDING"
                     return
-
-                self.entry_price = float(
-                    resp["data"]["average_price"]
-                )
-
-                self.stop_price = self.entry_price - self.SL_POINTS
-
-                self.entry_time = time.time()
 
                 self.engine.freeze_atm = True
 
@@ -323,8 +325,6 @@ class Strategy:
             
         symbol=self.position_symbol
 
-        target_price = self.entry_price + self.TP_POINTS
-
         try:
 
             resp = self.engine.client.placeorder(
@@ -341,7 +341,7 @@ class Strategy:
 
                 price_type="LIMIT",
 
-                price=target_price,
+                price=self.target_price,
 
                 product="MIS"
             )
@@ -358,7 +358,7 @@ class Strategy:
 
             print(
                 f"[TP ORDER PLACED] @"
-                f"{target_price}"
+                f"{self.target_price}"
             )
 
             return True
@@ -454,39 +454,33 @@ class Strategy:
             # TP FILLED ?
             # --------------------
 
-            resp = self.engine.client.orderstatus(
+            ltp = self.get_latest_ltp(self.current_symbol)
+            
+            if ltp is None:
+                return
 
-                order_id=self.tp_order_id,
+            # =====================================================
+            # CHECK TP ONLY IF PRICE REACHED TARGET
+            # =====================================================
 
-                strategy=STRATEGY
-            )
+            if ltp >= self.target_price:
 
-            if resp.get("status") == "success":
+                resp = self.engine.client.orderstatus(order_id=self.tp_order_id, strategy=STRATEGY)
 
-                status = resp["data"]["order_status"].lower()
-
-                if status == "complete":
+                if (resp.get("status") == "success" and resp["data"]["order_status"].lower() == "complete"):
 
                     self.engine.freeze_atm = False
 
                     self.exit_price = float(resp["data"]["average_price"])
 
-                    print(f"[TP HIT] Position closed. PNL of Trade : {(self.exit_price - self.entry_price)*self.ORDER_QTY:.2f}")
+                    print(
+                        f"[TP HIT] Position closed"
+                        f"PNL: {(self.exit_price-self.entry_price)*self.ORDER_QTY:.2f}"
+                    )
 
                     self.reset_trade_state()
 
                     return
-
-            # --------------------
-            # LTP
-            # --------------------
-
-            ltp = self.get_latest_ltp(
-                self.current_symbol
-            )
-
-            if ltp is None:
-                return
 
             # --------------------
             # SL
@@ -506,9 +500,7 @@ class Strategy:
             # TIME EXIT
             # --------------------
 
-            holding_time = ( time.time() - self.entry_time)
-
-            if holding_time > self.TIME_EXIT_SECONDS :
+            if time.time() >= self.exit_deadline:
 
                 print("[TIME EXIT TRIGGERED] Cancelling TP order and closing position with market order")
 
@@ -527,20 +519,9 @@ class Strategy:
     def get_latest_ltp(self, symbol):
 
         if symbol == "CE":
+            return self.engine.latest_ce_ltp
 
-            df = self.engine.get_ce_df()
-
-        else:
-
-            df = self.engine.get_pe_df()
-
-        if len(df) == 0:
-
-            return None
-
-        return float(
-            df.iloc[-1]["ltp_close"]
-        )
+        return self.engine.latest_pe_ltp
 
     # ==============================================================
     # REGIME DETECTION
@@ -766,7 +747,7 @@ class Strategy:
                     f"[STRATEGY ERROR] {e}"
                 )
 
-            time.sleep(1)
+            time.sleep(0.2)
 
 
 # =============================================================================
@@ -876,6 +857,14 @@ class MarketDataEngine:
 
         self.freeze_atm = False
 
+        # ==========================================================
+        # LIVE LTP CACHE
+        # ==========================================================
+
+        self.latest_index_ltp = None
+        self.latest_ce_ltp = None
+        self.latest_pe_ltp = None
+
     # =========================================================================
     # START ENGINE
     # =========================================================================
@@ -983,6 +972,8 @@ class MarketDataEngine:
 
                 ltp = float(payload.get("ltp", 0))
 
+                self.latest_index_ltp = ltp
+                
                 tick = {
 
                     "timestamp": timestamp,
@@ -1046,10 +1037,12 @@ class MarketDataEngine:
 
             if symbol == self.current_ce_symbol:
 
+                self.latest_ce_ltp = ltp
                 self.ce_ticks.append(tick)
 
             elif symbol == self.current_pe_symbol:
 
+                self.latest_pe_ltp = ltp
                 self.pe_ticks.append(tick)
 
         except Exception as e:
