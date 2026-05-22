@@ -3,17 +3,35 @@
 # =============================================================================
 
 import os
+import sys
 import time
+import logging
 import threading
 import numpy as np
-
-from datetime import datetime
-
 import pandas as pd
-
+from openalgo import api
+from datetime import datetime
 from dotenv import load_dotenv
 
-from openalgo import api
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | "
+        "%(levelname)-8s | "
+        "%(message)s"
+    ),
+    datefmt="%H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+
+logger = logging.getLogger("SENSEX")
 
 # =============================================================================
 # ENV
@@ -215,7 +233,7 @@ class Strategy:
 
             if resp.get("status") != "success":
 
-                print(f"[ENTRY FAILED] {resp}")
+                logger.error(f"[ENTRY FAILED] {resp}")
 
                 return
 
@@ -229,7 +247,7 @@ class Strategy:
 
             self.state = "ENTRY_PENDING"
 
-            print(
+            logger.info(
                 f"[ENTRY SENT] "
                 f"{symbol} "
                 f"@ {entry_price}"
@@ -237,7 +255,7 @@ class Strategy:
 
         except Exception as e:
 
-            print(f"[ENTRY ERROR] {e}")
+            logger.error(f"[ENTRY ERROR] {e}")
 
     def monitor_entry(self):
 
@@ -280,7 +298,7 @@ class Strategy:
 
                 self.engine.freeze_atm = True
 
-                print(
+                logger.info(
                     f"[ENTRY ORDER FILLED] "
                     f"{self.current_symbol} "
                     f"@ {self.entry_price}"
@@ -301,7 +319,7 @@ class Strategy:
 
                 if resp.get("status") == "success":
 
-                    print(
+                    logger.info(
                         "[ENTRY TIMEOUT] Order cancelled successfully"
                     )
 
@@ -311,15 +329,13 @@ class Strategy:
 
                 else:
 
-                    print(
+                    logger.error(
                         f"[ENTRY TIMEOUT] Failed to cancel order {self.entry_order_id}: {resp}"
                     )
 
         except Exception as e:
 
-            print(
-                f"[ENTRY MONITOR ERROR] {e}"
-            )
+            logger.error(f"[ENTRY MONITOR ERROR] {e}")
 
     def place_tp_order(self):
             
@@ -348,7 +364,7 @@ class Strategy:
 
             if resp.get("status") != "success":
 
-                print(
+                logger.error(
                     f"[TP ORDER FAILED] {resp}"
                 )
 
@@ -356,7 +372,7 @@ class Strategy:
 
             self.tp_order_id = resp["orderid"]
 
-            print(
+            logger.info(
                 f"[TP ORDER PLACED] @"
                 f"{self.target_price}"
             )
@@ -365,7 +381,7 @@ class Strategy:
 
         except Exception as e:
 
-            print(f"[TP ORDER ERROR] {e}")
+            logger.error(f"[TP ORDER ERROR] {e}")
 
             return False
 
@@ -394,7 +410,7 @@ class Strategy:
 
             if resp.get("status") != "success":
 
-                print(f"[EXIT FAILED] {resp}")
+                logger.error(f"[EXIT FAILED] {resp}")
 
                 return
 
@@ -402,11 +418,11 @@ class Strategy:
 
             self.state = "EXIT_PENDING"
 
-            print("[MARKET EXIT SENT]")
+            logger.info("[MARKET EXIT SENT]")
 
         except Exception as e:
 
-            print(f"[EXIT ERROR] {e}")
+            logger.error(f"[EXIT ERROR] {e}")
 
     def monitor_market_exit(self):
 
@@ -433,13 +449,13 @@ class Strategy:
 
                 self.exit_price = float(resp["data"]["average_price"])
 
-                print(f"[MARKET EXIT ORDER FILLED] PNL of Trade : {(self.exit_price - self.entry_price)*self.ORDER_QTY:.2f}")
+                logger.info(f"[MARKET EXIT ORDER FILLED] PNL of Trade : {(self.exit_price - self.entry_price)*self.ORDER_QTY:.2f}")
 
                 self.reset_trade_state()
 
         except Exception as e:
 
-            print(f"[MARKET EXIT MONITOR ERROR] {e}")\
+            logger.error(f"[MARKET EXIT MONITOR ERROR] {e}")\
             
             return
 
@@ -473,7 +489,7 @@ class Strategy:
 
                     self.exit_price = float(resp["data"]["average_price"])
 
-                    print(
+                    logger.info(
                         f"[TP HIT] Position closed"
                         f"PNL: {(self.exit_price-self.entry_price)*self.ORDER_QTY:.2f}"
                     )
@@ -488,7 +504,7 @@ class Strategy:
 
             if ltp <= self.stop_price:
 
-                print("[SL HIT] Cancelling TP order and closing position with market order")
+                logger.info("[SL HIT] Cancelling TP order and closing position with market order")
 
                 self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
 
@@ -502,7 +518,7 @@ class Strategy:
 
             if time.time() >= self.exit_deadline:
 
-                print("[TIME EXIT TRIGGERED] Cancelling TP order and closing position with market order")
+                logger.info("[TIME EXIT TRIGGERED] Cancelling TP order and closing position with market order")
 
                 self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
 
@@ -512,7 +528,7 @@ class Strategy:
 
         except Exception as e:
 
-            print(f"[POSITION MONITOR ERROR] {e}")
+            logger.error(f"[POSITION MONITOR ERROR] {e}")
 
             return
 
@@ -576,7 +592,7 @@ class Strategy:
 
         if self.regime != self.last_regime:
 
-            print(
+            logger.info(
                 f"[REGIME] {self.regime} | "
                 f"Slope: {self.slope:.4f} | "
                 f"RV Short: {self.rv_short:.6f} | "
@@ -711,41 +727,39 @@ class Strategy:
                         )
                         
                         if index_return < 0:
-                            print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                            logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
                             self.place_entry_order("CE")
 
                         elif index_return > 0:
-                            print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                            logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
                             self.place_entry_order("PE")
                         
                         elif abs(ce_z) < abs(pe_z):
 
-                            print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                            logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
                             self.place_entry_order("PE")
 
                         else:
 
-                            print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                            logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
                             self.place_entry_order("CE")
 
 
                     elif pe_signal:
 
-                        print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                        logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
 
                         self.place_entry_order("PE")
 
                     elif ce_signal:
 
-                        print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                        logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
 
                         self.place_entry_order("CE")
 
             except Exception as e:
 
-                print(
-                    f"[STRATEGY ERROR] {e}"
-                )
+                logger.error(f"[STRATEGY ERROR] {e}")
 
             time.sleep(0.2)
 
@@ -871,7 +885,7 @@ class MarketDataEngine:
 
     def start(self):
 
-        print("[INFO] Connecting websocket...")
+        logger.info("[INFO] Connecting websocket...")
 
         self.client.connect()
 
@@ -891,7 +905,7 @@ class MarketDataEngine:
             on_data_received=self.on_tick
         )
 
-        print("[INFO] Index subscribed")
+        logger.info("[INFO] Index subscribed")
 
         # =====================================================================
         # AGGREGATION THREAD
@@ -902,7 +916,7 @@ class MarketDataEngine:
             daemon=True
         ).start()
 
-        print("[INFO] Aggregation thread started")
+        logger.info("[INFO] Aggregation thread started")
 
         # =====================================================================
         # KEEP ALIVE
@@ -918,7 +932,7 @@ class MarketDataEngine:
 
     def reset_session(self):
 
-        print("[INFO] Resetting session")
+        logger.info("[INFO] Resetting session")
 
         with self.lock:
 
@@ -1033,7 +1047,7 @@ class MarketDataEngine:
                 "ltp": ltp
             }
 
-            # print(f"[TICK] {symbol} | Mid: {mid} | Spread: {spread} | LTP: {ltp}")
+            logger.debug(f"[TICK] {symbol} | Mid: {mid} | Spread: {spread} | LTP: {ltp}")
 
             if symbol == self.current_ce_symbol:
 
@@ -1047,7 +1061,7 @@ class MarketDataEngine:
 
         except Exception as e:
 
-            print(f"[ERROR] Tick Processing: {e}")
+            logger.error(f"[ERROR] Tick Processing: {e}")
 
     # =========================================================================
     # AGGREGATION LOOP
@@ -1238,20 +1252,14 @@ class MarketDataEngine:
                 on_data_received=self.on_tick
             )
 
-            print(
-                f"[INITIAL ATM] "
-                f"{self.current_ce_symbol}"
-            )
+            logger.info(f"[INITIAL ATM] {self.current_ce_symbol}")
 
             return
 
         if atm == self.current_atm:
             return
 
-        print(
-            f"[ATM SWITCH] "
-            f"{self.current_atm} -> {atm}"
-        )
+        logger.info(f"[ATM SWITCH] {self.current_atm} -> {atm}")
 
         old_instruments = [
 
@@ -1313,7 +1321,7 @@ class MarketDataEngine:
 
             self.pe_df = self.pe_df.iloc[0:0]
 
-        print(f"[NEW ATM] {self.current_ce_symbol}")
+        logger.info(f"[NEW ATM] {self.current_ce_symbol}")
 
     # =========================================================================
     # OPTION AGGREGATION
