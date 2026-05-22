@@ -1,0 +1,7 @@
+openalgo
+pandas
+numpy
+python-dotenv
+websocket-client
+plotly
+dash
