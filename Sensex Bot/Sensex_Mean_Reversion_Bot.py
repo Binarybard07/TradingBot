@@ -86,11 +86,11 @@ class Strategy:
         # PARAMETERS
         # ==========================================================
 
-        self.Z_WINDOW = 30
+        self.Z_WINDOW = 60
 
         self.Z_THRESHOLD = -2.0
 
-        self.SLOPE_THRESHOLD = 0.5
+        self.SLOPE_THRESHOLD = 0.4
 
         self.RV_MULTIPLIER = 1.5
 
@@ -106,21 +106,15 @@ class Strategy:
 
         self.ENTRY_TIMEOUT_SECONDS = 15
 
-        self.TP_POINTS = 5
-
-        self.SL_POINTS = 15
-
-        self.TIME_EXIT_SECONDS = 60
-
         self.ORDER_QTY = 100
 
         # ==================================================
         # DAILY RISK
         # ==================================================
 
-        self.DAILY_PROFIT_TARGET = 3000
+        self.DAILY_PROFIT_TARGET = 1000
 
-        self.DAILY_LOSS_LIMIT = -2000
+        self.DAILY_LOSS_LIMIT = -3000
 
         # ==================================================
         # STATE MACHINE
