@@ -122,8 +122,6 @@ class Strategy:
 
         self.state = "NO_POSITION"
 
-        self.allow_entries = True
-
         self.current_symbol = None
 
         self.entry_order_id = None
@@ -133,6 +131,10 @@ class Strategy:
         self.exit_order_id = None
 
         self.entry_price = None
+
+        self.exit_price = None
+
+        self.stop_price = None
 
         self.entry_time = None
 
@@ -155,6 +157,8 @@ class Strategy:
         self.position_symbol = None
 
         self.entry_price = None
+
+        self.exit_price = None
 
         self.entry_time = None
 
@@ -255,53 +259,59 @@ class Strategy:
 
             if status == "complete":
 
-                self.entry_price = float(
-                    resp["data"]["average_price"]
-                )
-
-                self.entry_time = time.time()
-
+                self.state = "POSITION_OPEN"
+                
                 success = self.place_tp_order()
 
                 if not success:
                     self.market_exit()
+                    self.state = "EXIT_PENDING"
                     return
 
-                self.state = "POSITION_OPEN"
+                self.entry_price = float(
+                    resp["data"]["average_price"]
+                )
+
+                self.stop_price = self.entry_price - self.SL_POINTS
+
+                self.entry_time = time.time()
 
                 self.engine.freeze_atm = True
 
                 print(
-                    f"[FILLED] "
+                    f"[ENTRY ORDER FILLED] "
                     f"{self.current_symbol} "
                     f"@ {self.entry_price}"
                 )
 
                 return
 
-            elapsed = (
-
-                time.time()
-                - self.entry_request_time
-
-            )
+            elapsed = time.time()- self.entry_request_time
 
             if elapsed > self.ENTRY_TIMEOUT_SECONDS:
 
-                self.engine.client.cancelorder(
+                resp = self.engine.client.cancelorder(
 
                     order_id=self.entry_order_id,
 
                     strategy=STRATEGY
                 )
 
-                print(
-                    "[ENTRY TIMEOUT]"
-                )
+                if resp.get("status") == "success":
 
-                self.engine.freeze_atm = False
+                    print(
+                        "[ENTRY TIMEOUT] Order cancelled successfully"
+                    )
 
-                self.reset_trade_state()
+                    self.engine.freeze_atm = False
+
+                    self.reset_trade_state()
+
+                else:
+
+                    print(
+                        f"[ENTRY TIMEOUT] Failed to cancel order {self.entry_order_id}: {resp}"
+                    )
 
         except Exception as e:
 
@@ -310,21 +320,10 @@ class Strategy:
             )
 
     def place_tp_order(self):
+            
+        symbol=self.position_symbol
 
-        if self.current_symbol == "CE":
-
-            symbol=self.position_symbol
-
-        else:
-
-            symbol=self.position_symbol
-
-        target_price = (
-
-            self.entry_price
-            + self.TP_POINTS
-
-        )
+        target_price = self.entry_price + self.TP_POINTS
 
         try:
 
@@ -350,7 +349,7 @@ class Strategy:
             if resp.get("status") != "success":
 
                 print(
-                    f"[TP FAILED] {resp}"
+                    f"[TP ORDER FAILED] {resp}"
                 )
 
                 return False
@@ -358,7 +357,7 @@ class Strategy:
             self.tp_order_id = resp["orderid"]
 
             print(
-                f"[TP PLACED] "
+                f"[TP ORDER PLACED] @"
                 f"{target_price}"
             )
 
@@ -366,21 +365,13 @@ class Strategy:
 
         except Exception as e:
 
-            print(
-                f"[TP ERROR] {e}"
-            )
+            print(f"[TP ORDER ERROR] {e}")
 
             return False
 
     def market_exit(self):
 
-        if self.current_symbol == "CE":
-
-            symbol=self.position_symbol
-
-        else:
-
-            symbol=self.position_symbol
+        symbol=self.position_symbol
 
         try:
 
@@ -403,9 +394,7 @@ class Strategy:
 
             if resp.get("status") != "success":
 
-                print(
-                    f"[EXIT FAILED] {resp}"
-                )
+                print(f"[EXIT FAILED] {resp}")
 
                 return
 
@@ -413,17 +402,13 @@ class Strategy:
 
             self.state = "EXIT_PENDING"
 
-            print(
-                "[MARKET EXIT SENT]"
-            )
+            print("[MARKET EXIT SENT]")
 
         except Exception as e:
 
-            print(
-                f"[EXIT ERROR] {e}"
-            )
+            print(f"[EXIT ERROR] {e}")
 
-    def monitor_exit(self):
+    def monitor_market_exit(self):
 
         if self.state != "EXIT_PENDING":
             return
@@ -440,28 +425,23 @@ class Strategy:
             if resp.get("status") != "success":
                 return
 
-            status = (
-
-                resp["data"]["order_status"]
-                .lower()
-
-            )
+            status = resp["data"]["order_status"].lower()
 
             if status == "complete":
 
                 self.engine.freeze_atm = False
 
-                print(
-                    "[POSITION CLOSED]"
-                )
+                self.exit_price = float(resp["data"]["average_price"])
+
+                print(f"[MARKET EXIT ORDER FILLED] PNL of Trade : {(self.exit_price - self.entry_price)*self.ORDER_QTY:.2f}")
 
                 self.reset_trade_state()
 
         except Exception as e:
 
-            print(
-                f"[EXIT MONITOR ERROR] {e}"
-            )
+            print(f"[MARKET EXIT MONITOR ERROR] {e}")\
+            
+            return
 
     def monitor_position(self):
 
@@ -483,20 +463,15 @@ class Strategy:
 
             if resp.get("status") == "success":
 
-                status = (
-
-                    resp["data"]["order_status"]
-                    .lower()
-
-                )
+                status = resp["data"]["order_status"].lower()
 
                 if status == "complete":
 
                     self.engine.freeze_atm = False
 
-                    print(
-                        "[TP HIT]"
-                    )
+                    self.exit_price = float(resp["data"]["average_price"])
+
+                    print(f"[TP HIT] Position closed. PNL of Trade : {(self.exit_price - self.entry_price)*self.ORDER_QTY:.2f}")
 
                     self.reset_trade_state()
 
@@ -517,25 +492,11 @@ class Strategy:
             # SL
             # --------------------
 
-            stop_price = (
+            if ltp <= self.stop_price:
 
-                self.entry_price
-                - self.SL_POINTS
+                print("[SL HIT] Cancelling TP order and closing position with market order")
 
-            )
-
-            if ltp <= stop_price:
-
-                print(
-                    "[SL HIT]"
-                )
-
-                self.engine.client.cancelorder(
-
-                    order_id=self.tp_order_id,
-
-                    strategy=STRATEGY
-                )
+                self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
 
                 self.market_exit()
 
@@ -545,38 +506,23 @@ class Strategy:
             # TIME EXIT
             # --------------------
 
-            holding_time = (
+            holding_time = ( time.time() - self.entry_time)
 
-                time.time()
-                - self.entry_time
+            if holding_time > self.TIME_EXIT_SECONDS :
 
-            )
+                print("[TIME EXIT TRIGGERED] Cancelling TP order and closing position with market order")
 
-            if (
-
-                holding_time
-                > self.TIME_EXIT_SECONDS
-
-            ):
-
-                print(
-                    "[TIME EXIT]"
-                )
-
-                self.engine.client.cancelorder(
-
-                    order_id=self.tp_order_id,
-
-                    strategy=STRATEGY
-                )
+                self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
 
                 self.market_exit()
 
+                return
+
         except Exception as e:
 
-            print(
-                f"[POSITION ERROR] {e}"
-            )
+            print(f"[POSITION MONITOR ERROR] {e}")
+
+            return
 
     def get_latest_ltp(self, symbol):
 
@@ -714,14 +660,11 @@ class Strategy:
         zscore = self.compute_zscore(
             ce_df
         )
-
-        if zscore is None:
-
-            return
-
-        if zscore < self.Z_THRESHOLD:
-
-            self.place_entry_order("CE")
+        
+        if zscore is not None and zscore < self.Z_THRESHOLD:
+            return True, zscore
+        
+        return False, None
 
     # ==============================================================
     # LONG PE SIGNAL
@@ -735,13 +678,10 @@ class Strategy:
             pe_df
         )
 
-        if zscore is None:
-
-            return
-
-        if zscore < self.Z_THRESHOLD:
-
-            self.place_entry_order("PE")
+        if zscore is not None and zscore < self.Z_THRESHOLD:
+            return True, zscore
+        
+        return False, None
 
 
     # ==============================================================
@@ -766,21 +706,59 @@ class Strategy:
 
                 elif self.state == "EXIT_PENDING":
 
-                    self.monitor_exit()
+                    self.monitor_market_exit()
 
                 elif (
 
                     self.state == "NO_POSITION"
 
-                    and self.allow_entries
-
                     and self.regime == "RANGE"
 
                 ):
+                    
+                    ce_signal, ce_z = self.evaluate_ce()
 
-                    self.evaluate_ce()
+                    pe_signal, pe_z = self.evaluate_pe()
 
-                    self.evaluate_pe()
+                    if ce_signal and pe_signal:
+
+                        index_return = (
+                            self.engine.get_index_df()["close"]
+                            .pct_change()
+                            .tail(30)
+                            .sum()
+                        )
+                        
+                        if index_return < 0:
+                            print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                            self.place_entry_order("CE")
+
+                        elif index_return > 0:
+                            print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                            self.place_entry_order("PE")
+                        
+                        elif abs(ce_z) < abs(pe_z):
+
+                            print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                            self.place_entry_order("PE")
+
+                        else:
+
+                            print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                            self.place_entry_order("CE")
+
+
+                    elif pe_signal:
+
+                        print(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+
+                        self.place_entry_order("PE")
+
+                    elif ce_signal:
+
+                        print(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+
+                        self.place_entry_order("CE")
 
             except Exception as e:
 
@@ -1342,10 +1320,7 @@ class MarketDataEngine:
 
             self.pe_df = self.pe_df.iloc[0:0]
 
-        print(
-            f"[NEW ATM] "
-            f"{self.current_ce_symbol}"
-        )
+        print(f"[NEW ATM] {self.current_ce_symbol}")
 
     # =========================================================================
     # OPTION AGGREGATION
