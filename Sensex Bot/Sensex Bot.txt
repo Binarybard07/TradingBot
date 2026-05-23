@@ -5,5 +5,4 @@ Hypothesis - The price of sensex option contracts is very volatile and there is 
 Ornstein-Uhlenbeck process
 
 TP Order Placement getting delayed
-TP order not getting filled even when price crosses the limit price 
-Add proper time level logging with info debug etc
+TP order not getting filled even when price crosses the limit price
