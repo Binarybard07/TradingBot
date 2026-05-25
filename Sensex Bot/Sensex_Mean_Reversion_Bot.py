@@ -13,25 +13,29 @@ from openalgo import api
 from datetime import datetime
 from dotenv import load_dotenv
 
-
 # =============================================================================
 # LOGGING
 # =============================================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format=(
-        "%(asctime)s | "
-        "%(levelname)-8s | "
-        "%(message)s"
-    ),
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ]
+logger = logging.getLogger("SENSEX")
+logger.setLevel(logging.INFO)
+
+handler = logging.StreamHandler(sys.stdout)
+
+formatter = logging.Formatter(
+    fmt="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S"
 )
 
-logger = logging.getLogger("SENSEX")
+handler.setFormatter(formatter)
+
+# Remove any old handlers if script is restarted
+logger.handlers.clear()
+
+logger.addHandler(handler)
+
+# Prevent messages from bubbling up to root logger
+logger.propagate = False
 
 # =============================================================================
 # ENV
@@ -455,7 +459,7 @@ class Strategy:
 
         except Exception as e:
 
-            logger.error(f"[MARKET EXIT MONITOR ERROR] {e}")\
+            logger.error(f"[MARKET EXIT MONITOR ERROR] {e}")
             
             return
 
