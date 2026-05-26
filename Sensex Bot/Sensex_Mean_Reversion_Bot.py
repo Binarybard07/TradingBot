@@ -190,6 +190,14 @@ class Strategy:
 
         self.state = "NO_POSITION"
 
+        self.stop_price = None
+
+        self.target_price = None
+
+        self.exit_deadline = None
+
+        self.entry_request_time = None
+
     def place_entry_order(self, option_type):
 
         if self.state != "NO_POSITION":
@@ -213,6 +221,12 @@ class Strategy:
         entry_price = float(
             df.iloc[-1]["best_ask"]
         )
+
+        if entry_price <= 0:
+
+            logger.warning("Invalid entry price, skipping order")
+
+            return
 
         try:
 
@@ -290,6 +304,7 @@ class Strategy:
                 self.target_price = self.entry_price + self.TP_POINTS
                 self.stop_price = self.entry_price - self.SL_POINTS
                 self.exit_deadline = time.time() + self.TIME_EXIT_SECONDS
+                self.engine.freeze_atm = True
                 
                 self.state = "POSITION_OPEN"
                 
@@ -297,15 +312,14 @@ class Strategy:
 
                 if not success:
                     self.market_exit()
-                    self.state = "EXIT_PENDING"
                     return
-
-                self.engine.freeze_atm = True
 
                 logger.info(
                     f"[ENTRY ORDER FILLED] "
-                    f"{self.current_symbol} "
-                    f"@ {self.entry_price}"
+                    f"{self.current_symbol} | "
+                    f"Entry: {self.entry_price} | "
+                    f"Target: {self.target_price} | "
+                    f"Stop Loss: {self.stop_price}"
                 )
 
                 return
@@ -323,9 +337,7 @@ class Strategy:
 
                 if resp.get("status") == "success":
 
-                    logger.info(
-                        "[ENTRY TIMEOUT] Order cancelled successfully"
-                    )
+                    logger.info("[ENTRY TIMEOUT] Order cancelled successfully")
 
                     self.engine.freeze_atm = False
 
@@ -333,9 +345,7 @@ class Strategy:
 
                 else:
 
-                    logger.error(
-                        f"[ENTRY TIMEOUT] Failed to cancel order {self.entry_order_id}: {resp}"
-                    )
+                    logger.error(f"[ENTRY TIMEOUT] Failed to cancel order {self.entry_order_id}: {resp}")
 
         except Exception as e:
 
@@ -377,8 +387,7 @@ class Strategy:
             self.tp_order_id = resp["orderid"]
 
             logger.info(
-                f"[TP ORDER PLACED] @"
-                f"{self.target_price}"
+                f"[TP ORDER PLACED] @ {self.target_price}"
             )
 
             return True
@@ -494,7 +503,7 @@ class Strategy:
                     self.exit_price = float(resp["data"]["average_price"])
 
                     logger.info(
-                        f"[TP HIT] Position closed"
+                        f"[TP HIT] Position closed | "
                         f"PNL: {(self.exit_price-self.entry_price)*self.ORDER_QTY:.2f}"
                     )
 
@@ -510,7 +519,12 @@ class Strategy:
 
                 logger.info("[SL HIT] Cancelling TP order and closing position with market order")
 
-                self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
+                resp = self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
+
+                if resp.get("status") == "success":
+                    logger.info(f"[SL HIT] TP order cancelled successfully")
+                else:
+                    logger.error(f"[SL HIT] Failed to cancel TP order {self.tp_order_id}: {resp}")
 
                 self.market_exit()
 
@@ -524,7 +538,12 @@ class Strategy:
 
                 logger.info("[TIME EXIT TRIGGERED] Cancelling TP order and closing position with market order")
 
-                self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
+                resp = self.engine.client.cancelorder( order_id=self.tp_order_id, strategy=STRATEGY)
+
+                if resp.get("status") == "success":
+                    logger.info(f"[TIME EXIT] TP order cancelled successfully")
+                else:
+                    logger.error(f"[TIME EXIT] Failed to cancel TP order {self.tp_order_id}: {resp}")
 
                 self.market_exit()
 
@@ -683,6 +702,91 @@ class Strategy:
             return True, zscore
         
         return False, None
+
+    # ==============================================================
+    # CLOSE ALL POSITIONS/ORDERS for graceful shutdown
+    # ==============================================================
+
+    def close_all_strategy_positions(self):
+
+        logger.info("CLOSING STRATEGY ORDERS/POSITIONS")
+
+        try:
+
+            # ==========================================================
+            # CANCEL ENTRY ORDER
+            # ==========================================================
+
+            if self.state == "ENTRY_PENDING" and self.entry_order_id:
+
+                resp = self.engine.client.cancelorder(
+
+                    order_id=self.entry_order_id,
+
+                    strategy=STRATEGY
+                )
+
+                if resp.get("status") == "success":
+                    logger.info(f"ENTRY ORDER CANCELLED {self.entry_order_id}")
+                else:
+                    logger.error(f"Failed to cancel ENTRY order {self.entry_order_id}: {resp}")
+
+        except Exception:
+
+            logger.exception("ENTRY CANCEL FAILED")
+
+        try:
+
+            # ==========================================================
+            # CANCEL TP ORDER
+            # ==========================================================
+
+            if self.tp_order_id:
+
+                resp = self.engine.client.cancelorder(
+
+                    order_id=self.tp_order_id,
+
+                    strategy=STRATEGY
+                )
+
+                if resp.get("status") == "success":
+                    logger.info(f"TP ORDER CANCELLED {self.tp_order_id}")
+                else:
+                    logger.error(f"Failed to cancel TP order {self.tp_order_id}: {resp}")
+
+        except Exception:
+
+            logger.exception("TP CANCEL FAILED")
+
+        try:
+
+            # ==========================================================
+            # IF POSITION OPEN -> MARKET EXIT
+            # ==========================================================
+
+            if self.state == "POSITION_OPEN":
+
+                logger.warning( "OPEN POSITION FOUND -> MARKET EXIT")
+
+                self.market_exit()
+
+                if self.exit_order_id:
+
+                    for _ in range(10):
+
+                        resp = self.engine.client.orderstatus( order_id=self.exit_order_id, strategy=STRATEGY)
+
+                        if (resp.get("status") == "success" and resp["data"]["order_status"].lower() == "complete"):
+                            break
+
+                        time.sleep(1)
+
+        except Exception:
+
+            logger.exception(
+                "POSITION CLOSE FAILED"
+            )
 
 
     # ==============================================================
@@ -882,6 +986,8 @@ class MarketDataEngine:
         self.latest_index_ltp = None
         self.latest_ce_ltp = None
         self.latest_pe_ltp = None
+
+        self.strategy = None
 
     # =========================================================================
     # START ENGINE
@@ -1278,9 +1384,13 @@ class MarketDataEngine:
             }
         ]
 
-        self.client.unsubscribe_depth(
-            old_instruments
-        )
+        logger.debug(f"Unsubscribing from old instruments: {old_instruments}")
+        
+        if self.client.unsubscribe_depth(old_instruments):
+            logger.info(f"Successfully unsubscribed from old instruments: {old_instruments}")
+
+        else:
+            logger.error(f"Failed to unsubscribe from old instruments: {old_instruments}")
 
         self.current_atm = atm
 
@@ -1318,6 +1428,9 @@ class MarketDataEngine:
 
         self.ce_ticks.clear()
         self.pe_ticks.clear()
+
+        self.latest_ce_ltp = None
+        self.latest_pe_ltp = None
 
         with self.lock:
 
@@ -1464,6 +1577,110 @@ class MarketDataEngine:
 
             return self.pe_df.copy()
 
+    def shutdown(self):
+
+        logger.warning("=" * 80)
+        logger.warning("GRACEFUL SHUTDOWN INITIATED")
+        logger.warning("=" * 80)
+
+        self.stop_event.set()
+
+        time.sleep(0.5)
+
+        try:
+
+            # ==========================================================
+            # CLOSE STRATEGY POSITIONS
+            # ==========================================================
+
+            if self.strategy is not None:
+
+                self.strategy.close_all_strategy_positions()
+                self.strategy.reset_trade_state()
+
+        except Exception:
+
+            logger.exception(
+                "FAILED DURING POSITION CLEANUP"
+            )
+
+        try:
+
+            # ==========================================================
+            # UNSUBSCRIBE INDEX
+            # ==========================================================
+
+            self.client.unsubscribe_ltp(
+                [
+                    {
+                        "exchange": INDEX_EXCHANGE,
+                        "symbol": INDEX_SYMBOL
+                    }
+                ]
+            )
+
+        except Exception:
+
+            logger.exception(
+                "INDEX UNSUBSCRIBE FAILED"
+            )
+
+        try:
+
+            # ==========================================================
+            # UNSUBSCRIBE OPTIONS
+            # ==========================================================
+
+            instruments = []
+
+            if self.current_ce_symbol:
+
+                instruments.append(
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": self.current_ce_symbol
+                    }
+                )
+
+            if self.current_pe_symbol:
+
+                instruments.append(
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": self.current_pe_symbol
+                    }
+                )
+
+            if instruments:
+
+                self.client.unsubscribe_depth(
+                    instruments
+                )
+
+        except Exception:
+
+            logger.exception(
+                "OPTION UNSUBSCRIBE FAILED"
+            )
+
+        try:
+
+            self.client.disconnect()
+
+            logger.info(
+                "WEBSOCKET DISCONNECTED"
+            )
+
+        except Exception:
+
+            logger.exception(
+                "DISCONNECT FAILED"
+            )
+
+        logger.warning(
+            "SHUTDOWN COMPLETE"
+        )
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -1479,4 +1696,20 @@ if __name__ == "__main__":
 
     strategy = Strategy(engine)
 
-    strategy.strategy_loop()
+    engine.strategy = strategy
+
+    try:
+
+        strategy.strategy_loop()
+
+    except KeyboardInterrupt:
+
+        logger.warning("CTRL+C RECEIVED. Performing graceful shutdown...")
+
+    except Exception:
+
+        logger.exception("FATAL ERROR. Performing graceful shutdown...")
+
+    finally:
+
+        engine.shutdown()

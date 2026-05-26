@@ -4,5 +4,6 @@ Hypothesis - The price of sensex option contracts is very volatile and there is 
 
 Ornstein-Uhlenbeck process
 
-TP Order Placement getting delayed
 TP order not getting filled even when price crosses the limit price
+Add logging of unsubscription of old contracts
+Add graceful shutdwon
