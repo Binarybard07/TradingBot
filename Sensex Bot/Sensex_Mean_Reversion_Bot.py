@@ -118,9 +118,9 @@ class Strategy:
 
         self.TP_POINTS = 5
 
-        self.SL_POINTS = 15
+        self.SL_POINTS = 10
 
-        self.TIME_EXIT_SECONDS = 300
+        self.TIME_EXIT_SECONDS = 120
 
         # ==================================================
         # EXECUTION
@@ -169,6 +169,10 @@ class Strategy:
         self.last_regime = None
 
         self.position_symbol = None
+
+        self.NO_LTP_TIMEOUT_SECONDS = 5
+
+        self.no_ltp_start_time = None
 
     def reset_trade_state(self):
 
@@ -486,13 +490,44 @@ class Strategy:
             ltp = self.get_latest_ltp(self.current_symbol)
             
             if ltp is None:
+
+                if self.no_ltp_start_time is None:
+
+                    self.no_ltp_start_time = time.time()
+
+                elapsed = (time.time() - self.no_ltp_start_time)
+
+                logger.warning(f"LTP not available for last {elapsed:.1f}s")
+
+                if elapsed >= self.NO_LTP_TIMEOUT_SECONDS:
+
+                    logger.error(f"No LTP received for last {elapsed:.1f}s. Exiting position.")
+
+                    resp = self.engine.client.cancelorder(order_id=self.tp_order_id, strategy=STRATEGY)
+
+                    if resp.get("status") != "success":
+
+                        if self.check_tp_filled():
+
+                            logger.info("TP already filled")
+
+                            self.engine.freeze_atm = False
+
+                            self.reset_trade_state()
+
+                            return
+
+                    self.market_exit()
+
                 return
 
+            self.no_ltp_start_time = None
+
             # =====================================================
-            # CHECK TP ONLY IF PRICE REACHED TARGET
+            # CHECK TP ONLY IF PRICE REACHED NEAR TARGET
             # =====================================================
 
-            if ltp >= self.target_price:
+            if ltp >= self.target_price - 1:
 
                 resp = self.engine.client.orderstatus(order_id=self.tp_order_id, strategy=STRATEGY)
 
@@ -512,10 +547,10 @@ class Strategy:
                     return
 
             # --------------------
-            # SL
+            # CHECK SL ONLY IF PRICE REACHED NEAR Stop Loss
             # --------------------
 
-            if ltp <= self.stop_price:
+            if ltp <= self.stop_price + 1:
 
                 logger.info("[SL HIT] Cancelling TP order and closing position with market order")
 
@@ -525,6 +560,19 @@ class Strategy:
                     logger.info(f"[SL HIT] TP order cancelled successfully")
                 else:
                     logger.error(f"[SL HIT] Failed to cancel TP order {self.tp_order_id}: {resp}")
+
+                    if self.check_tp_filled():
+
+                        logger.info(
+                            f"[TP HIT] Position closed | "
+                            f"PNL: {(self.exit_price-self.entry_price)*self.ORDER_QTY:.2f}"
+                        )
+
+                        self.engine.freeze_atm = False
+
+                        self.reset_trade_state()
+
+                        return
 
                 self.market_exit()
 
@@ -545,6 +593,19 @@ class Strategy:
                 else:
                     logger.error(f"[TIME EXIT] Failed to cancel TP order {self.tp_order_id}: {resp}")
 
+                    if self.check_tp_filled():
+
+                        logger.info(
+                            f"[TP HIT] Position closed | "
+                            f"PNL: {(self.exit_price-self.entry_price)*self.ORDER_QTY:.2f}"
+                        )
+
+                        self.engine.freeze_atm = False
+
+                        self.reset_trade_state()
+
+                        return
+
                 self.market_exit()
 
                 return
@@ -554,6 +615,29 @@ class Strategy:
             logger.error(f"[POSITION MONITOR ERROR] {e}")
 
             return
+
+    def check_tp_filled(self):
+
+        if not self.tp_order_id:
+            return False
+
+        try:
+
+            resp = self.engine.client.orderstatus(order_id=self.tp_order_id, strategy=STRATEGY)
+
+            if (resp.get("status") == "success" and resp["data"]["order_status"].lower() == "complete"):
+
+                self.exit_price = float(resp["data"]["average_price"])
+
+                return True
+            
+            return False
+
+        except Exception:
+
+            logger.exception("TP STATUS CHECK FAILED")
+
+            return False
 
     def get_latest_ltp(self, symbol):
 
@@ -1387,7 +1471,7 @@ class MarketDataEngine:
         logger.debug(f"Unsubscribing from old instruments: {old_instruments}")
         
         if self.client.unsubscribe_depth(old_instruments):
-            logger.info(f"Successfully unsubscribed from old instruments: {old_instruments}")
+            logger.debug(f"Successfully unsubscribed from old instruments: {old_instruments}")
 
         else:
             logger.error(f"Failed to unsubscribe from old instruments: {old_instruments}")
@@ -1712,4 +1796,5 @@ if __name__ == "__main__":
 
     finally:
 
+        logger.warning("INITIATING GRACEFUL SHUTDOWN...")
         engine.shutdown()
