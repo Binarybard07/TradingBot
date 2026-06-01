@@ -8,9 +8,9 @@
 #   - ATM-1 / ATM / ATM+1 PE
 #
 # Stores:
-#   data/YYYY-MM-DD/index.parquet
-#   data/YYYY-MM-DD/options.parquet
-#   data/YYYY-MM-DD/atm_switches.parquet
+#   data/YYYY-MM-DD/index/part_XXXXXX.parquet
+#   data/YYYY-MM-DD/options/part_XXXXXX.parquet
+#   data/YYYY-MM-DD/atm_switches/part_XXXXXX.parquet
 #
 # No signals.
 # No features.
@@ -54,9 +54,12 @@ OPTION_EXCHANGE = "BFO"
 INDEX_SYMBOL = "SENSEX"
 EXPIRY = "27MAY26"
 
-BASE_DIR = Path("data")
+BASE_DIR = Path("/home/ubuntu/TradingBot/Sensex Bot/data")
 
 MAX_ROWS_IN_MEMORY = 5000
+
+LOCAL_TIMEZONE = "Asia/Kolkata"
+TIMESTAMP_UNIT = "ms"
 
 # =============================================================================
 # LOGGING
@@ -93,7 +96,7 @@ class SensexCollector:
         )
 
         self.stop_event = threading.Event()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
         self.current_second = None
 
@@ -104,15 +107,18 @@ class SensexCollector:
 
         self.option_tick_buffers = {}
         self.prev_mid_close = {}
+        self.prev_mid_exchange_timestamp = {}
 
         self.index_ticks = []
         self.prev_index_close = None
+        self.prev_index_exchange_timestamp = None
 
         self.index_buffer = []
         self.options_buffer = []
         self.atm_switch_buffer = []
 
         self.current_date = datetime.now().date()
+        self.part_counters = {}
 
         self._ensure_day_folder()
 
@@ -123,9 +129,35 @@ class SensexCollector:
         self.day_folder = BASE_DIR / str(self.current_date)
         self.day_folder.mkdir(parents=True, exist_ok=True)
 
-        self.index_file = self.day_folder / "index.parquet"
-        self.options_file = self.day_folder / "options.parquet"
-        self.atm_file = self.day_folder / "atm_switches.parquet"
+        self.index_folder = self.day_folder / "index"
+        self.options_folder = self.day_folder / "options"
+        self.atm_folder = self.day_folder / "atm_switches"
+
+        self.index_folder.mkdir(parents=True, exist_ok=True)
+        self.options_folder.mkdir(parents=True, exist_ok=True)
+        self.atm_folder.mkdir(parents=True, exist_ok=True)
+
+        self.part_counters = {
+            "index": self._next_part_number(self.index_folder),
+            "options": self._next_part_number(self.options_folder),
+            "atm_switches": self._next_part_number(self.atm_folder)
+        }
+
+    # -------------------------------------------------------------------------
+
+    def _next_part_number(self, folder):
+
+        existing_parts = sorted(folder.glob("part_*.parquet"))
+
+        if not existing_parts:
+            return 1
+
+        last_part = existing_parts[-1].stem.replace("part_", "")
+
+        try:
+            return int(last_part) + 1
+        except ValueError:
+            return len(existing_parts) + 1
 
     # -------------------------------------------------------------------------
 
@@ -166,6 +198,16 @@ class SensexCollector:
 
     # -------------------------------------------------------------------------
 
+    def parse_exchange_timestamp(self, exchange_ts):
+
+        return (
+            pd.to_datetime(exchange_ts, unit=TIMESTAMP_UNIT, utc=True)
+            .tz_convert(LOCAL_TIMEZONE)
+            .tz_localize(None)
+        )
+
+    # -------------------------------------------------------------------------
+
     def start(self):
 
         logger.info("Connecting...")
@@ -184,6 +226,11 @@ class SensexCollector:
 
         threading.Thread(
             target=self.aggregation_loop,
+            daemon=True
+        ).start()
+
+        threading.Thread(
+            target=self.health_loop,
             daemon=True
         ).start()
 
@@ -206,51 +253,56 @@ class SensexCollector:
             if exchange_ts is None:
                 return
 
-            ts = pd.to_datetime(exchange_ts)
+            ts = self.parse_exchange_timestamp(exchange_ts)
 
-            if ts.date() != self.current_date:
-                self.flush_all()
-                self.current_date = ts.date()
-                self._ensure_day_folder()
+            with self.lock:
 
-            if symbol == INDEX_SYMBOL:
+                if ts.date() != self.current_date:
+                    self.flush_all()
+                    self.current_date = ts.date()
+                    self._ensure_day_folder()
+                    self.reset_intraday_state()
 
-                ltp = float(payload.get("ltp", 0))
+                if symbol == INDEX_SYMBOL:
 
-                self.latest_index_price = ltp
+                    ltp = float(payload.get("ltp", 0))
 
-                self.index_ticks.append(
-                    {
-                        "timestamp": ts,
-                        "ltp": ltp
-                    }
-                )
+                    self.latest_index_price = ltp
 
-                return
+                    self.index_ticks.append(
+                        {
+                            "timestamp": ts,
+                            "ltp": ltp,
+                            "exchange_timestamp": ts
+                        }
+                    )
 
-            depth = payload.get("depth", {})
+                    return
 
-            bids = depth.get("buy", [])
-            asks = depth.get("sell", [])
+                depth = payload.get("depth", {})
 
-            if not bids or not asks:
-                return
+                bids = depth.get("buy", [])
+                asks = depth.get("sell", [])
 
-            best_bid = float(bids[0]["price"])
-            best_ask = float(asks[0]["price"])
+                if not bids or not asks:
+                    return
 
-            tick = {
-                "timestamp": ts,
-                "mid": (best_bid + best_ask) / 2,
-                "spread": best_ask - best_bid,
-                "best_bid": best_bid,
-                "best_ask": best_ask,
-                "best_bid_qty": int(bids[0]["quantity"]),
-                "best_ask_qty": int(asks[0]["quantity"]),
-                "ltp": float(payload.get("ltp", 0))
-            }
+                best_bid = float(bids[0]["price"])
+                best_ask = float(asks[0]["price"])
 
-            self.option_tick_buffers.setdefault(symbol, []).append(tick)
+                tick = {
+                    "timestamp": ts,
+                    "exchange_timestamp": ts,
+                    "mid": (best_bid + best_ask) / 2,
+                    "spread": best_ask - best_bid,
+                    "best_bid": best_bid,
+                    "best_ask": best_ask,
+                    "best_bid_qty": int(bids[0]["quantity"]),
+                    "best_ask_qty": int(asks[0]["quantity"]),
+                    "ltp": float(payload.get("ltp", 0))
+                }
+
+                self.option_tick_buffers.setdefault(symbol, []).append(tick)
 
         except Exception:
             logger.exception("Tick processing failed")
@@ -269,8 +321,12 @@ class SensexCollector:
             elif now > self.current_second:
 
                 self.update_subscriptions()
-                self.aggregate_index()
-                self.aggregate_options()
+
+                with self.lock:
+                    atm_snapshot = self.current_atm
+
+                self.aggregate_index(atm_snapshot)
+                self.aggregate_options(atm_snapshot)
 
                 self.current_second = now
 
@@ -278,58 +334,89 @@ class SensexCollector:
 
     # -------------------------------------------------------------------------
 
+    def health_loop(self):
+
+        while not self.stop_event.is_set():
+            self.stop_event.wait(60)
+
+            if self.stop_event.is_set():
+                break
+
+            with self.lock:
+                option_ticks = sum(len(ticks) for ticks in self.option_tick_buffers.values())
+
+                logger.info(
+                    "HEALTH | date=%s | atm=%s | subscribed=%d | index_ticks=%d | "
+                    "option_ticks=%d | buffered_index=%d | buffered_options=%d | "
+                    "buffered_atm_switches=%d",
+                    self.current_date,
+                    self.current_atm,
+                    len(self.subscribed_symbols),
+                    len(self.index_ticks),
+                    option_ticks,
+                    len(self.index_buffer),
+                    len(self.options_buffer),
+                    len(self.atm_switch_buffer)
+                )
+
+    # -------------------------------------------------------------------------
+
     def update_subscriptions(self):
 
-        atm = self.calculate_atm()
+        with self.lock:
+            atm = self.calculate_atm()
 
-        if atm is None:
-            return
+            if atm is None:
+                return
 
-        target_symbols = self.get_target_symbols(atm)
+            target_symbols = self.get_target_symbols(atm)
 
-        if self.current_atm is None:
+            if self.current_atm is None:
 
-            self.current_atm = atm
+                initial_atm = atm
+                instruments = [
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": s
+                    }
+                    for s in target_symbols.keys()
+                ]
 
-            instruments = [
-                {
-                    "exchange": OPTION_EXCHANGE,
-                    "symbol": s
-                }
-                for s in target_symbols.keys()
-            ]
+                initial_symbols = set(target_symbols.keys())
 
+            elif atm == self.current_atm:
+                return
+
+            else:
+                old_atm = self.current_atm
+
+                old_symbols = self.subscribed_symbols
+                new_symbols = set(target_symbols.keys())
+
+                to_unsub = old_symbols - new_symbols
+                to_sub = new_symbols - old_symbols
+
+                index_price = self.latest_index_price
+                last_exchange_timestamp = (
+                    self.index_ticks[-1]["exchange_timestamp"]
+                    if self.index_ticks else self.prev_index_exchange_timestamp
+                )
+
+                initial_atm = None
+                instruments = None
+
+        if initial_atm is not None:
             self.client.subscribe_depth(
                 instruments,
                 on_data_received=self.on_tick
             )
 
-            self.subscribed_symbols = set(target_symbols.keys())
+            with self.lock:
+                self.current_atm = initial_atm
+                self.subscribed_symbols = initial_symbols
 
-            logger.info(f"Initial ATM = {atm}")
+            logger.info(f"Initial ATM = {initial_atm}")
             return
-
-        if atm == self.current_atm:
-            return
-
-        old_atm = self.current_atm
-
-        old_symbols = self.subscribed_symbols
-        new_symbols = set(target_symbols.keys())
-
-        to_unsub = old_symbols - new_symbols
-        to_sub = new_symbols - old_symbols
-
-        if to_unsub:
-            self.client.unsubscribe_depth(
-                [
-                    {
-                        "exchange": OPTION_EXCHANGE,
-                        "symbol": s
-                    }
-                    for s in to_unsub
-                ]
-            )
 
         if to_sub:
             self.client.subscribe_depth(
@@ -343,162 +430,210 @@ class SensexCollector:
                 on_data_received=self.on_tick
             )
 
-        self.atm_switch_buffer.append(
-            {
-                "timestamp": datetime.now(),
-                "old_atm": old_atm,
-                "new_atm": atm,
-                "index_price": self.latest_index_price
-            }
-        )
+        if to_unsub:
+            self.client.unsubscribe_depth(
+                [
+                    {
+                        "exchange": OPTION_EXCHANGE,
+                        "symbol": s
+                    }
+                    for s in to_unsub
+                ]
+            )
 
-        self.current_atm = atm
-        self.subscribed_symbols = new_symbols
+        with self.lock:
+            self.atm_switch_buffer.append(
+                {
+                    "timestamp": datetime.now(),
+                    "old_atm": old_atm,
+                    "new_atm": atm,
+                    "index_price": index_price,
+                    "atm_snapshot": atm,
+                    "expiry": EXPIRY,
+                    "last_exchange_timestamp": last_exchange_timestamp
+                }
+            )
+
+            self.current_atm = atm
+            self.subscribed_symbols = new_symbols
 
         logger.info(f"ATM SWITCH {old_atm} -> {atm}")
 
     # -------------------------------------------------------------------------
 
-    def aggregate_index(self):
+    def reset_intraday_state(self):
 
-        if len(self.index_ticks) == 0:
-
-            if self.prev_index_close is None:
-                return
-
-            close = self.prev_index_close
-
-        else:
-
-            close = self.index_ticks[-1]["ltp"]
-
-            self.prev_index_close = close
-
-            self.index_ticks.clear()
-
-        self.index_buffer.append(
-            {
-                "timestamp": self.current_second,
-                "index_ltp": close,
-                "atm_strike": self.current_atm
-            }
-        )
-
-        if len(self.index_buffer) >= MAX_ROWS_IN_MEMORY:
-            self.flush_index()
+        self.option_tick_buffers = {}
+        self.prev_mid_close = {}
+        self.prev_mid_exchange_timestamp = {}
+        self.index_ticks = []
+        self.prev_index_close = None
+        self.prev_index_exchange_timestamp = None
 
     # -------------------------------------------------------------------------
 
-    def aggregate_options(self):
+    def aggregate_index(self, atm_snapshot):
 
-        if self.current_atm is None:
-            return
+        with self.lock:
 
-        targets = self.get_target_symbols(self.current_atm)
+            if len(self.index_ticks) == 0:
 
-        for symbol, (strike, opt_type, distance) in targets.items():
+                if self.prev_index_close is None:
+                    return
 
-            ticks = self.option_tick_buffers.get(symbol, [])
-
-            prev_close = self.prev_mid_close.get(symbol)
-
-            if len(ticks) == 0:
-
-                if prev_close is None:
-                    continue
-
-                row = {
-                    "timestamp": self.current_second,
-                    "contract_symbol": symbol,
-                    "strike": strike,
-                    "option_type": opt_type,
-                    "distance_from_atm": distance,
-                    "mid_open": prev_close,
-                    "mid_high": prev_close,
-                    "mid_low": prev_close,
-                    "mid_close": prev_close,
-                    "spread_avg": 0,
-                    "best_bid": prev_close,
-                    "best_ask": prev_close,
-                    "best_bid_qty": 0,
-                    "best_ask_qty": 0,
-                    "ltp_close": prev_close,
-                    "tick_count": 0
-                }
+                close = self.prev_index_close
+                last_exchange_timestamp = self.prev_index_exchange_timestamp
 
             else:
 
-                mids = [x["mid"] for x in ticks]
-                spreads = [x["spread"] for x in ticks]
+                close = self.index_ticks[-1]["ltp"]
+                last_exchange_timestamp = self.index_ticks[-1]["exchange_timestamp"]
 
-                row = {
+                self.prev_index_close = close
+                self.prev_index_exchange_timestamp = last_exchange_timestamp
+
+                self.index_ticks.clear()
+
+            self.index_buffer.append(
+                {
                     "timestamp": self.current_second,
-                    "contract_symbol": symbol,
-                    "strike": strike,
-                    "option_type": opt_type,
-                    "distance_from_atm": distance,
-                    "mid_open": mids[0],
-                    "mid_high": max(mids),
-                    "mid_low": min(mids),
-                    "mid_close": mids[-1],
-                    "spread_avg": sum(spreads) / len(spreads),
-                    "best_bid": ticks[-1]["best_bid"],
-                    "best_ask": ticks[-1]["best_ask"],
-                    "best_bid_qty": ticks[-1]["best_bid_qty"],
-                    "best_ask_qty": ticks[-1]["best_ask_qty"],
-                    "ltp_close": ticks[-1]["ltp"],
-                    "tick_count": len(ticks)
+                    "index_ltp": close,
+                    "atm_snapshot": atm_snapshot,
+                    "expiry": EXPIRY,
+                    "last_exchange_timestamp": last_exchange_timestamp
                 }
+            )
 
-                self.prev_mid_close[symbol] = mids[-1]
-
-                self.option_tick_buffers[symbol] = []
-
-            self.options_buffer.append(row)
-
-        if len(self.options_buffer) >= MAX_ROWS_IN_MEMORY:
-            self.flush_options()
-
-        if len(self.atm_switch_buffer) >= 100:
-            self.flush_atm()
+            if len(self.index_buffer) >= MAX_ROWS_IN_MEMORY:
+                self.flush_index()
 
     # -------------------------------------------------------------------------
 
-    def _append_parquet(self, file_path, rows):
+    def aggregate_options(self, atm_snapshot):
+
+        if atm_snapshot is None:
+            return
+
+        with self.lock:
+
+            targets = self.get_target_symbols(atm_snapshot)
+
+            for symbol, (strike, opt_type, distance) in targets.items():
+
+                ticks = self.option_tick_buffers.get(symbol, [])
+
+                prev_close = self.prev_mid_close.get(symbol)
+                prev_exchange_timestamp = self.prev_mid_exchange_timestamp.get(symbol)
+                distance_steps = distance // 100
+
+                if len(ticks) == 0:
+
+                    if prev_close is None:
+                        continue
+
+                    row = {
+                        "timestamp": self.current_second,
+                        "contract_symbol": symbol,
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "distance_steps": distance_steps,
+                        "atm_snapshot": atm_snapshot,
+                        "expiry": EXPIRY,
+                        "last_exchange_timestamp": prev_exchange_timestamp,
+                        "mid_open": prev_close,
+                        "mid_high": prev_close,
+                        "mid_low": prev_close,
+                        "mid_close": prev_close,
+                        "spread_avg": 0,
+                        "best_bid": prev_close,
+                        "best_ask": prev_close,
+                        "best_bid_qty": 0,
+                        "best_ask_qty": 0,
+                        "ltp_close": prev_close,
+                        "tick_count": 0
+                    }
+
+                else:
+
+                    mids = [x["mid"] for x in ticks]
+                    spreads = [x["spread"] for x in ticks]
+
+                    row = {
+                        "timestamp": self.current_second,
+                        "contract_symbol": symbol,
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "distance_steps": distance_steps,
+                        "atm_snapshot": atm_snapshot,
+                        "expiry": EXPIRY,
+                        "last_exchange_timestamp": ticks[-1]["exchange_timestamp"],
+                        "mid_open": mids[0],
+                        "mid_high": max(mids),
+                        "mid_low": min(mids),
+                        "mid_close": mids[-1],
+                        "spread_avg": sum(spreads) / len(spreads),
+                        "best_bid": ticks[-1]["best_bid"],
+                        "best_ask": ticks[-1]["best_ask"],
+                        "best_bid_qty": ticks[-1]["best_bid_qty"],
+                        "best_ask_qty": ticks[-1]["best_ask_qty"],
+                        "ltp_close": ticks[-1]["ltp"],
+                        "tick_count": len(ticks)
+                    }
+
+                    self.prev_mid_close[symbol] = mids[-1]
+                    self.prev_mid_exchange_timestamp[symbol] = ticks[-1]["exchange_timestamp"]
+
+                    self.option_tick_buffers[symbol] = []
+
+                self.options_buffer.append(row)
+
+            if len(self.options_buffer) >= MAX_ROWS_IN_MEMORY:
+                self.flush_options()
+
+            if len(self.atm_switch_buffer) >= 100:
+                self.flush_atm()
+
+    # -------------------------------------------------------------------------
+
+    def _write_parquet_chunk(self, folder, counter_key, rows):
 
         if not rows:
             return
 
-        df_new = pd.DataFrame(rows)
+        part_number = self.part_counters[counter_key]
+        file_path = folder / f"part_{part_number:06d}.parquet"
 
-        if file_path.exists():
-            df_old = pd.read_parquet(file_path)
-            df_new = pd.concat([df_old, df_new], ignore_index=True)
+        pd.DataFrame(rows).to_parquet(file_path, index=False)
 
-        df_new.to_parquet(file_path, index=False)
+        self.part_counters[counter_key] += 1
 
     # -------------------------------------------------------------------------
 
     def flush_index(self):
 
-        self._append_parquet(self.index_file, self.index_buffer)
+        self._write_parquet_chunk(self.index_folder, "index", self.index_buffer)
         self.index_buffer.clear()
 
     def flush_options(self):
 
-        self._append_parquet(self.options_file, self.options_buffer)
+        self._write_parquet_chunk(self.options_folder, "options", self.options_buffer)
         self.options_buffer.clear()
 
     def flush_atm(self):
 
-        self._append_parquet(self.atm_file, self.atm_switch_buffer)
+        self._write_parquet_chunk(
+            self.atm_folder,
+            "atm_switches",
+            self.atm_switch_buffer
+        )
         self.atm_switch_buffer.clear()
 
     def flush_all(self):
 
-        self.flush_index()
-        self.flush_options()
-        self.flush_atm()
+        with self.lock:
+            self.flush_index()
+            self.flush_options()
+            self.flush_atm()
 
     # -------------------------------------------------------------------------
 
