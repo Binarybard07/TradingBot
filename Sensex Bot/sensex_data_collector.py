@@ -52,7 +52,7 @@ INDEX_EXCHANGE = "BSE_INDEX"
 OPTION_EXCHANGE = "BFO"
 
 INDEX_SYMBOL = "SENSEX"
-EXPIRY = "27MAY26"
+EXPIRY = "04JUN26"
 
 BASE_DIR = Path("/home/ubuntu/TradingBot/Sensex Bot/data")
 
