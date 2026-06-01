@@ -54,9 +54,12 @@ OPTION_EXCHANGE = "BFO"
 INDEX_SYMBOL = "SENSEX"
 EXPIRY = "27MAY26"
 
-BASE_DIR = Path("data")
+BASE_DIR = Path("/home/ubuntu/TradingBot/Sensex Bot/data")
 
 MAX_ROWS_IN_MEMORY = 5000
+
+LOCAL_TIMEZONE = "Asia/Kolkata"
+TIMESTAMP_UNIT = "ms"
 
 # =============================================================================
 # LOGGING
@@ -195,6 +198,16 @@ class SensexCollector:
 
     # -------------------------------------------------------------------------
 
+    def parse_exchange_timestamp(self, exchange_ts):
+
+        return (
+            pd.to_datetime(exchange_ts, unit=TIMESTAMP_UNIT, utc=True)
+            .tz_convert(LOCAL_TIMEZONE)
+            .tz_localize(None)
+        )
+
+    # -------------------------------------------------------------------------
+
     def start(self):
 
         logger.info("Connecting...")
@@ -240,7 +253,7 @@ class SensexCollector:
             if exchange_ts is None:
                 return
 
-            ts = pd.to_datetime(exchange_ts)
+            ts = self.parse_exchange_timestamp(exchange_ts)
 
             with self.lock:
 
