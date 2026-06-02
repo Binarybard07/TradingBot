@@ -105,8 +105,6 @@ class Strategy:
             daemon=True
         )
 
-        self.health_thread.start()
-
         # ==========================================================
         # REGIME
         # ==========================================================
@@ -188,6 +186,10 @@ class Strategy:
         self.NO_LTP_TIMEOUT_SECONDS = 5
 
         self.no_ltp_start_time = None
+
+    def start_health_monitor(self):
+
+        self.health_thread.start()
 
     def reset_trade_state(self):
 
@@ -1275,7 +1277,6 @@ class MarketDataEngine:
         # LIVE LTP CACHE
         # ==========================================================
 
-        self.latest_index_ltp = None
         self.latest_ce_ltp = None
         self.latest_pe_ltp = None
 
@@ -1350,6 +1351,24 @@ class MarketDataEngine:
 
         self.pe_ticks.clear()
 
+        self.prev_index_close = None
+        
+        self.prev_ce_close = None
+        
+        self.prev_pe_close = None
+
+        self.latest_index_price = None
+
+        self.latest_ce_ltp = None
+        
+        self.latest_pe_ltp = None
+
+        self.current_atm = None
+        
+        self.current_ce_symbol = None
+        
+        self.current_pe_symbol = None
+
     # =========================================================================
     # CALLBACK
     # =========================================================================
@@ -1389,8 +1408,6 @@ class MarketDataEngine:
                 self.last_index_tick_time = time.time()
 
                 ltp = float(payload.get("ltp", 0))
-
-                self.latest_index_ltp = ltp
                 
                 tick = {
 
@@ -1547,9 +1564,11 @@ class MarketDataEngine:
 
         else:
 
-            ticks = self.index_ticks.copy()
+            with self.lock:
 
-            self.index_ticks.clear()
+                ticks = self.index_ticks.copy()
+
+                self.index_ticks = []
 
             prices = [t["ltp"] for t in ticks]
 
@@ -1836,9 +1855,11 @@ class MarketDataEngine:
 
         else:
 
-            ticks = tick_buffer.copy()
+            with self.lock:
 
-            tick_buffer.clear()
+                ticks = tick_buffer
+                
+                del tick_buffer[:]
 
             mids = [t["mid"] for t in ticks]
 
@@ -1888,29 +1909,6 @@ class MarketDataEngine:
             setattr(self, df_name, current_df)
 
         self.last_df_growth_time = time.time()
-
-    # =========================================================================
-    # HEALTH MONITOR
-    # =========================================================================
-
-    def _log_frozen_market_data(self, label, df, column_name):
-
-        try:
-
-            if df is None or len(df) < 30:
-                return
-
-            recent = df[column_name].tail(30)
-
-            if recent.nunique(dropna=True) <= 1:
-
-                logger.warning(
-                    f"[HEALTH WARNING] Frozen {label} market data detected: last 30 close values are unchanged"
-                )
-
-        except Exception:
-
-            logger.exception(f"[HEALTH WARNING] Failed frozen-data check for {label}")
 
     # =========================================================================
     # SAFE DATA ACCESS
@@ -2054,6 +2052,8 @@ if __name__ == "__main__":
     strategy = Strategy(engine)
 
     engine.strategy = strategy
+
+    strategy.start_health_monitor()
 
     try:
 
