@@ -69,7 +69,7 @@ OPTION_EXCHANGE = "BFO"
 
 INDEX_SYMBOL = "SENSEX"
 
-EXPIRY = "27MAY26"
+EXPIRY = "04JUN26"
 
 # =============================================================================
 # SETTINGS
@@ -91,6 +91,21 @@ class Strategy:
     def __init__(self, engine):
 
         self.engine = engine
+
+        self.last_strategy_loop_time = time.time()
+
+        self.last_regime_time = time.time()
+
+        self.last_position_monitor_time = time.time()
+
+        self.last_health_summary_time = time.time()
+
+        self.health_thread = threading.Thread(
+            target=self.health_monitor_loop,
+            daemon=True
+        )
+
+        self.health_thread.start()
 
         # ==========================================================
         # REGIME
@@ -478,6 +493,8 @@ class Strategy:
 
     def monitor_position(self):
 
+        self.last_position_monitor_time = time.time()
+
         if self.state != "POSITION_OPEN":
             return
 
@@ -651,6 +668,8 @@ class Strategy:
     # ==============================================================
     
     def detect_regime(self):
+
+        self.last_regime_time = time.time()
 
         df = self.engine.get_index_df()
 
@@ -881,6 +900,8 @@ class Strategy:
 
         while not self.engine.stop_event.is_set():
 
+            self.last_strategy_loop_time = time.time()
+
             try:
 
                 self.detect_regime()
@@ -954,6 +975,181 @@ class Strategy:
                 logger.error(f"[STRATEGY ERROR] {e}")
 
             time.sleep(0.2)
+
+    def get_health_context(self):
+
+        return (
+            f"ATM: {self.engine.current_atm}\n"
+            f"CE: {self.engine.current_ce_symbol}\n"
+            f"PE: {self.engine.current_pe_symbol}\n"
+            f"State: {self.state}"
+        )
+
+    def _log_health_warning(self, message):
+
+        logger.warning(
+            f"[HEALTH WARNING]\n{message}\n\n{self.get_health_context()}"
+        )
+
+    def _log_health_critical(self, message):
+
+        logger.critical(
+            f"[HEALTH CRITICAL]\n{message}\n\n{self.get_health_context()}"
+        )
+
+    def _log_health_summary(self, now):
+
+        index_age = now - self.engine.last_index_tick_time
+
+        ce_age = now - self.engine.last_ce_tick_time
+
+        pe_age = now - self.engine.last_pe_tick_time
+
+        agg_age = now - self.engine.last_aggregation_time
+
+        df_age = now - self.engine.last_df_growth_time
+
+        strategy_age = now - self.last_strategy_loop_time
+
+        regime_age = now - self.last_regime_time
+
+        atm_update_age = now - self.engine.last_atm_update_time
+
+        logger.info(
+            "[HEALTH OK]\n\n"
+            f"Index Tick Age: {index_age:.1f}s\n"
+            f"CE Tick Age: {ce_age:.1f}s\n"
+            f"PE Tick Age: {pe_age:.1f}s\n\n"
+            f"Aggregation Age: {agg_age:.1f}s\n"
+            f"DataFrame Growth Age: {df_age:.1f}s\n\n"
+            f"Strategy Age: {strategy_age:.1f}s\n"
+            f"Regime Age: {regime_age:.1f}s\n\n"
+            f"ATM Update Age: {atm_update_age / 60:.1f}m\n\n"
+            f"ATM: {self.engine.current_atm}\n\n"
+            f"State: {self.state}\n\n"
+            f"Index Rows: {len(self.engine.index_df)}\n"
+            f"CE Rows: {len(self.engine.ce_df)}\n"
+            f"PE Rows: {len(self.engine.pe_df)}"
+        )
+
+    # ==============================================================
+    # HEALTH MONITOR
+    # ==============================================================
+
+    def health_monitor_loop(self):
+
+        while not self.engine.stop_event.wait(60):
+
+            now = time.time()
+
+            index_age = now - self.engine.last_index_tick_time
+
+            ce_age = now - self.engine.last_ce_tick_time
+
+            pe_age = now - self.engine.last_pe_tick_time
+
+            agg_age = now - self.engine.last_aggregation_time
+
+            df_age = now - self.engine.last_df_growth_time
+
+            strategy_age = now - self.last_strategy_loop_time
+
+            regime_age = now - self.last_regime_time
+
+            if self.state == "POSITION_OPEN":
+
+                position_monitor_age = now - self.last_position_monitor_time
+
+                if position_monitor_age > 10:
+
+                    self._log_health_warning(
+                        f"Position monitoring appears stalled\n\nPosition Monitor Age: {position_monitor_age:.1f}s"
+                    )
+
+            if index_age > 5:
+
+                self._log_health_warning(
+                    f"No index tick received for {index_age:.1f} seconds"
+                )
+
+            if ce_age > 10:
+
+                self._log_health_warning(
+                    f"No CE tick received for {ce_age:.1f} seconds"
+                )
+
+            if pe_age > 10:
+
+                self._log_health_warning(
+                    f"No PE tick received for {pe_age:.1f} seconds"
+                )
+
+            if agg_age > 10:
+
+                self._log_health_critical("Aggregation loop stalled")
+
+            if df_age > 10:
+
+                self._log_health_critical("No new rows added to dataframes")
+
+            if strategy_age > 10:
+
+                self._log_health_critical("Strategy loop stalled")
+
+            if regime_age > 60:
+
+                self._log_health_warning(
+                    f"Regime detection has not executed for 60+ seconds\n\nRegime Age: {regime_age:.1f}s"
+                )
+
+            if index_age > 5 and ce_age > 10 and pe_age > 10:
+
+                self._log_health_critical(
+                    "Market data stalled across all feeds - websocket/connectivity issue suspected"
+                )
+
+            elif index_age > 5 and ce_age <= 10 and pe_age <= 10:
+
+                self._log_health_warning(
+                    "Index feed stalled while option feeds remain active"
+                )
+
+            elif index_age <= 5 and ce_age > 10 and pe_age > 10:
+
+                self._log_health_critical(
+                    "Option feeds stalled - subscription issue suspected"
+                )
+
+            if now - self.last_health_summary_time >= 1800:
+
+                self._log_health_summary(now)
+
+                self.last_health_summary_time = now
+
+            self._log_frozen_market_data("index", self.engine.index_df, "close")
+
+            self._log_frozen_market_data("CE", self.engine.ce_df, "mid_close")
+
+            self._log_frozen_market_data("PE", self.engine.pe_df, "mid_close")
+
+    def _log_frozen_market_data(self, label, df, column_name):
+
+        try:
+
+            if df is None or len(df) < 30:
+                return
+
+            recent = df[column_name].tail(30)
+
+            if recent.nunique(dropna=True) <= 1:
+
+                self._log_health_warning(
+                    f"Frozen {label} market data detected: last 30 close values are unchanged"
+                )
+
+        except Exception:
+
+            logger.exception(f"[HEALTH WARNING] Failed frozen-data check for {label}")
 
 
 # =============================================================================
@@ -1062,6 +1258,18 @@ class MarketDataEngine:
         self.current_pe_symbol = None
 
         self.freeze_atm = False
+
+        self.last_index_tick_time = time.time()
+
+        self.last_ce_tick_time = time.time()
+
+        self.last_pe_tick_time = time.time()
+
+        self.last_aggregation_time = time.time()
+
+        self.last_df_growth_time = time.time()
+
+        self.last_atm_update_time = time.time()
 
         # ==========================================================
         # LIVE LTP CACHE
@@ -1178,6 +1386,8 @@ class MarketDataEngine:
 
             if symbol == INDEX_SYMBOL:
 
+                self.last_index_tick_time = time.time()
+
                 ltp = float(payload.get("ltp", 0))
 
                 self.latest_index_ltp = ltp
@@ -1245,10 +1455,14 @@ class MarketDataEngine:
 
             if symbol == self.current_ce_symbol:
 
+                self.last_ce_tick_time = time.time()
+
                 self.latest_ce_ltp = ltp
                 self.ce_ticks.append(tick)
 
             elif symbol == self.current_pe_symbol:
+
+                self.last_pe_tick_time = time.time()
 
                 self.latest_pe_ltp = ltp
                 self.pe_ticks.append(tick)
@@ -1284,6 +1498,8 @@ class MarketDataEngine:
     # =========================================================================
 
     def aggregate_all(self):
+
+        self.last_aggregation_time = time.time()
 
         self.update_atm_contracts()
 
@@ -1359,6 +1575,8 @@ class MarketDataEngine:
             self.index_df.loc[len(self.index_df)] = row
 
             self.index_df = self.index_df.iloc[-MAX_ROWS:]
+
+        self.last_df_growth_time = time.time()
 
 
     # =========================================================================
@@ -1446,6 +1664,8 @@ class MarketDataEngine:
                 on_data_received=self.on_tick
             )
 
+            self.last_atm_update_time = time.time()
+
             logger.info(f"[INITIAL ATM] {self.current_ce_symbol}")
 
             return
@@ -1467,14 +1687,6 @@ class MarketDataEngine:
                 "symbol": self.current_pe_symbol
             }
         ]
-
-        logger.debug(f"Unsubscribing from old instruments: {old_instruments}")
-        
-        if self.client.unsubscribe_depth(old_instruments):
-            logger.debug(f"Successfully unsubscribed from old instruments: {old_instruments}")
-
-        else:
-            logger.error(f"Failed to unsubscribe from old instruments: {old_instruments}")
 
         self.current_atm = atm
 
@@ -1505,10 +1717,46 @@ class MarketDataEngine:
             }
         ]
 
-        self.client.subscribe_depth(
-            new_instruments,
-            on_data_received=self.on_tick
-        )
+        old_keys = {
+            (instrument["exchange"], instrument["symbol"])
+            for instrument in old_instruments
+        }
+
+        new_keys = {
+            (instrument["exchange"], instrument["symbol"])
+            for instrument in new_instruments
+        }
+
+        to_sub = [
+            instrument
+            for instrument in new_instruments
+            if (instrument["exchange"], instrument["symbol"]) not in old_keys
+        ]
+
+        to_unsub = [
+            instrument
+            for instrument in old_instruments
+            if (instrument["exchange"], instrument["symbol"]) not in new_keys
+        ]
+
+        if to_sub:
+
+            self.client.subscribe_depth(
+                to_sub,
+                on_data_received=self.on_tick
+            )
+
+        if to_unsub:
+
+            logger.debug(f"Unsubscribing from old instruments: {to_unsub}")
+
+            if self.client.unsubscribe_depth(to_unsub):
+                logger.debug(f"Successfully unsubscribed from old instruments: {to_unsub}")
+
+            else:
+                logger.error(f"Failed to unsubscribe from old instruments: {to_unsub}")
+
+        self.last_atm_update_time = time.time()
 
         self.ce_ticks.clear()
         self.pe_ticks.clear()
@@ -1638,6 +1886,31 @@ class MarketDataEngine:
             current_df = current_df.iloc[-MAX_ROWS:]
 
             setattr(self, df_name, current_df)
+
+        self.last_df_growth_time = time.time()
+
+    # =========================================================================
+    # HEALTH MONITOR
+    # =========================================================================
+
+    def _log_frozen_market_data(self, label, df, column_name):
+
+        try:
+
+            if df is None or len(df) < 30:
+                return
+
+            recent = df[column_name].tail(30)
+
+            if recent.nunique(dropna=True) <= 1:
+
+                logger.warning(
+                    f"[HEALTH WARNING] Frozen {label} market data detected: last 30 close values are unchanged"
+                )
+
+        except Exception:
+
+            logger.exception(f"[HEALTH WARNING] Failed frozen-data check for {label}")
 
     # =========================================================================
     # SAFE DATA ACCESS
