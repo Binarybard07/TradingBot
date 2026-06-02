@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from openalgo import api
 
@@ -320,15 +322,19 @@ class SensexCollector:
 
             elif now > self.current_second:
 
-                self.update_subscriptions()
+                try:
+                    self.update_subscriptions()
 
-                with self.lock:
-                    atm_snapshot = self.current_atm
+                    with self.lock:
+                        atm_snapshot = self.current_atm
 
-                self.aggregate_index(atm_snapshot)
-                self.aggregate_options(atm_snapshot)
+                    self.aggregate_index(atm_snapshot)
+                    self.aggregate_options(atm_snapshot)
 
-                self.current_second = now
+                    self.current_second = now
+
+                except Exception:
+                    logger.exception("Aggregation cycle failed")
 
             time.sleep(0.05)
 
@@ -603,7 +609,10 @@ class SensexCollector:
         part_number = self.part_counters[counter_key]
         file_path = folder / f"part_{part_number:06d}.parquet"
 
-        pd.DataFrame(rows).to_parquet(file_path, index=False)
+        df = pd.DataFrame(rows)
+        table = pa.Table.from_pandas(df, preserve_index=False, nthreads=1)
+
+        pq.write_table(table, file_path)
 
         self.part_counters[counter_key] += 1
 
