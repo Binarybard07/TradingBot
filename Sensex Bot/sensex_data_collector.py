@@ -108,12 +108,8 @@ class SensexCollector:
         self.subscribed_symbols = set()
 
         self.option_tick_buffers = {}
-        self.prev_mid_close = {}
-        self.prev_mid_exchange_timestamp = {}
 
         self.index_ticks = []
-        self.prev_index_close = None
-        self.prev_index_exchange_timestamp = None
 
         self.index_buffer = []
         self.options_buffer = []
@@ -200,10 +196,10 @@ class SensexCollector:
 
     # -------------------------------------------------------------------------
 
-    def parse_exchange_timestamp(self, exchange_ts):
+    def parse_tick_timestamp(self, raw_ts):
 
         return (
-            pd.to_datetime(exchange_ts, unit=TIMESTAMP_UNIT, utc=True)
+            pd.to_datetime(raw_ts, unit=TIMESTAMP_UNIT, utc=True)
             .tz_convert(LOCAL_TIMEZONE)
             .tz_localize(None)
         )
@@ -250,12 +246,12 @@ class SensexCollector:
             symbol = message.get("symbol")
             payload = message.get("data", {})
 
-            exchange_ts = payload.get("timestamp")
+            raw_ts = payload.get("timestamp")
 
-            if exchange_ts is None:
+            if raw_ts is None:
                 return
 
-            ts = self.parse_exchange_timestamp(exchange_ts)
+            ts = self.parse_tick_timestamp(raw_ts)
 
             with self.lock:
 
@@ -274,8 +270,7 @@ class SensexCollector:
                     self.index_ticks.append(
                         {
                             "timestamp": ts,
-                            "ltp": ltp,
-                            "exchange_timestamp": ts
+                            "ltp": ltp
                         }
                     )
 
@@ -294,7 +289,6 @@ class SensexCollector:
 
                 tick = {
                     "timestamp": ts,
-                    "exchange_timestamp": ts,
                     "mid": (best_bid + best_ask) / 2,
                     "spread": best_ask - best_bid,
                     "best_bid": best_bid,
@@ -403,10 +397,6 @@ class SensexCollector:
                 to_sub = new_symbols - old_symbols
 
                 index_price = self.latest_index_price
-                last_exchange_timestamp = (
-                    self.index_ticks[-1]["exchange_timestamp"]
-                    if self.index_ticks else self.prev_index_exchange_timestamp
-                )
 
                 initial_atm = None
                 instruments = None
@@ -455,8 +445,7 @@ class SensexCollector:
                     "new_atm": atm,
                     "index_price": index_price,
                     "atm_snapshot": atm,
-                    "expiry": EXPIRY,
-                    "last_exchange_timestamp": last_exchange_timestamp
+                    "expiry": EXPIRY
                 }
             )
 
@@ -470,11 +459,7 @@ class SensexCollector:
     def reset_intraday_state(self):
 
         self.option_tick_buffers = {}
-        self.prev_mid_close = {}
-        self.prev_mid_exchange_timestamp = {}
         self.index_ticks = []
-        self.prev_index_close = None
-        self.prev_index_exchange_timestamp = None
 
     # -------------------------------------------------------------------------
 
@@ -483,30 +468,18 @@ class SensexCollector:
         with self.lock:
 
             if len(self.index_ticks) == 0:
+                return
 
-                if self.prev_index_close is None:
-                    return
+            close = self.index_ticks[-1]["ltp"]
 
-                close = self.prev_index_close
-                last_exchange_timestamp = self.prev_index_exchange_timestamp
-
-            else:
-
-                close = self.index_ticks[-1]["ltp"]
-                last_exchange_timestamp = self.index_ticks[-1]["exchange_timestamp"]
-
-                self.prev_index_close = close
-                self.prev_index_exchange_timestamp = last_exchange_timestamp
-
-                self.index_ticks.clear()
+            self.index_ticks.clear()
 
             self.index_buffer.append(
                 {
                     "timestamp": self.current_second,
                     "index_ltp": close,
                     "atm_snapshot": atm_snapshot,
-                    "expiry": EXPIRY,
-                    "last_exchange_timestamp": last_exchange_timestamp
+                    "expiry": EXPIRY
                 }
             )
 
@@ -527,69 +500,36 @@ class SensexCollector:
             for symbol, (strike, opt_type, distance) in targets.items():
 
                 ticks = self.option_tick_buffers.get(symbol, [])
-
-                prev_close = self.prev_mid_close.get(symbol)
-                prev_exchange_timestamp = self.prev_mid_exchange_timestamp.get(symbol)
                 distance_steps = distance // 100
 
                 if len(ticks) == 0:
+                    continue
 
-                    if prev_close is None:
-                        continue
+                mids = [x["mid"] for x in ticks]
+                spreads = [x["spread"] for x in ticks]
 
-                    row = {
-                        "timestamp": self.current_second,
-                        "contract_symbol": symbol,
-                        "strike": strike,
-                        "option_type": opt_type,
-                        "distance_steps": distance_steps,
-                        "atm_snapshot": atm_snapshot,
-                        "expiry": EXPIRY,
-                        "last_exchange_timestamp": prev_exchange_timestamp,
-                        "mid_open": prev_close,
-                        "mid_high": prev_close,
-                        "mid_low": prev_close,
-                        "mid_close": prev_close,
-                        "spread_avg": 0,
-                        "best_bid": prev_close,
-                        "best_ask": prev_close,
-                        "best_bid_qty": 0,
-                        "best_ask_qty": 0,
-                        "ltp_close": prev_close,
-                        "tick_count": 0
-                    }
+                row = {
+                    "timestamp": self.current_second,
+                    "contract_symbol": symbol,
+                    "strike": strike,
+                    "option_type": opt_type,
+                    "distance_steps": distance_steps,
+                    "atm_snapshot": atm_snapshot,
+                    "expiry": EXPIRY,
+                    "mid_open": mids[0],
+                    "mid_high": max(mids),
+                    "mid_low": min(mids),
+                    "mid_close": mids[-1],
+                    "spread_avg": sum(spreads) / len(spreads),
+                    "best_bid": ticks[-1]["best_bid"],
+                    "best_ask": ticks[-1]["best_ask"],
+                    "best_bid_qty": ticks[-1]["best_bid_qty"],
+                    "best_ask_qty": ticks[-1]["best_ask_qty"],
+                    "ltp_close": ticks[-1]["ltp"],
+                    "tick_count": len(ticks)
+                }
 
-                else:
-
-                    mids = [x["mid"] for x in ticks]
-                    spreads = [x["spread"] for x in ticks]
-
-                    row = {
-                        "timestamp": self.current_second,
-                        "contract_symbol": symbol,
-                        "strike": strike,
-                        "option_type": opt_type,
-                        "distance_steps": distance_steps,
-                        "atm_snapshot": atm_snapshot,
-                        "expiry": EXPIRY,
-                        "last_exchange_timestamp": ticks[-1]["exchange_timestamp"],
-                        "mid_open": mids[0],
-                        "mid_high": max(mids),
-                        "mid_low": min(mids),
-                        "mid_close": mids[-1],
-                        "spread_avg": sum(spreads) / len(spreads),
-                        "best_bid": ticks[-1]["best_bid"],
-                        "best_ask": ticks[-1]["best_ask"],
-                        "best_bid_qty": ticks[-1]["best_bid_qty"],
-                        "best_ask_qty": ticks[-1]["best_ask_qty"],
-                        "ltp_close": ticks[-1]["ltp"],
-                        "tick_count": len(ticks)
-                    }
-
-                    self.prev_mid_close[symbol] = mids[-1]
-                    self.prev_mid_exchange_timestamp[symbol] = ticks[-1]["exchange_timestamp"]
-
-                    self.option_tick_buffers[symbol] = []
+                self.option_tick_buffers[symbol] = []
 
                 self.options_buffer.append(row)
 
