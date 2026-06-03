@@ -77,15 +77,15 @@ EXPIRY = "04JUN26"
 
 STRATEGY = "SENSEX_MEAN_REVERSION"
 
-MAX_ROWS = 5000
+MAX_ROWS = 100
 
 STRIKE_SIZE = 100
 
 ATM_SWITCH_COOLDOWN = 10
 
-MAX_TICK_SILENCE_SECONDS = 15
+MAX_TICK_SILENCE_SECONDS = 5
 
-WS_STALE_THRESHOLD = 30
+WS_STALE_THRESHOLD = 5
 
 WS_RECOVERY_COOLDOWN = 60
 
@@ -265,6 +265,8 @@ class Strategy:
 
                 logger.error(f"[ENTRY FAILED] {resp}")
 
+                self.engine.freeze_atm = False
+
                 return
 
             self.entry_order_id = resp["orderid"]
@@ -277,6 +279,8 @@ class Strategy:
 
             self.state = "ENTRY_PENDING"
 
+            self.engine.freeze_atm = True
+
             logger.info(
                 f"[ENTRY SENT] "
                 f"{symbol} "
@@ -284,6 +288,8 @@ class Strategy:
             )
 
         except Exception:
+
+            self.engine.freeze_atm = False
 
             logger.exception("[ENTRY ERROR]")
 
@@ -316,7 +322,6 @@ class Strategy:
                 self.target_price = self.entry_price + self.TP_POINTS
                 self.stop_price = self.entry_price - self.SL_POINTS
                 self.exit_deadline = time.time() + self.TIME_EXIT_SECONDS
-                self.engine.freeze_atm = True
                 self.state = "POSITION_OPEN"
                 success = self.place_tp_order()
 
@@ -324,12 +329,15 @@ class Strategy:
                     self.market_exit()
                     return
 
+                fill_latency = self.entry_time - self.entry_request_time
+
                 logger.info(
                     f"[ENTRY ORDER FILLED] "
                     f"{self.current_symbol} | "
                     f"Entry: {self.entry_price} | "
                     f"Target: {self.target_price} | "
-                    f"Stop Loss: {self.stop_price}"
+                    f"Stop Loss: {self.stop_price} | "
+                    f"Fill Latency: {fill_latency:.2f}s"
                 )
 
                 return
@@ -963,9 +971,11 @@ class Strategy:
 
     def health_monitor_loop(self):
 
-        while not self.engine.stop_event.wait(60):
+        while not self.engine.stop_event.wait(WS_STALE_THRESHOLD):
 
             now = time.time()
+
+            callback_age = now - self.engine.last_ws_callback_time
 
             index_age = now - self.engine.last_index_tick_time
 
@@ -973,22 +983,20 @@ class Strategy:
 
             pe_age = now - self.engine.last_pe_tick_time
 
-            # All feeds stale -> WS recovery
-            if (index_age > WS_STALE_THRESHOLD
-                    and ce_age > WS_STALE_THRESHOLD
-                    and pe_age > WS_STALE_THRESHOLD):
+            # WS callback stale -> recovery
+            if callback_age > WS_STALE_THRESHOLD:
 
                 if now - self.engine.last_ws_recovery_time > WS_RECOVERY_COOLDOWN:
 
                     logger.warning(
-                        f"[WS RECOVERY] All feeds stale "
+                        f"[WS RECOVERY] No callbacks for {callback_age:.0f}s "
                         f"(Index {index_age:.0f}s, CE {ce_age:.0f}s, PE {pe_age:.0f}s)"
                     )
 
                     self.engine.recover_websocket()
 
             # Individual feed warnings
-            elif index_age > 15 or ce_age > 15 or pe_age > 15:
+            elif index_age > 5 or ce_age > 5 or pe_age > 5:
 
                 logger.warning(
                     f"[HEALTH] Stale feeds — "
@@ -1269,7 +1277,8 @@ class MarketDataEngine:
                     "ltp": ltp
                 }
 
-                self.index_ticks.append(tick)
+                with self.lock:
+                    self.index_ticks.append(tick)
 
                 return
 
@@ -1328,14 +1337,18 @@ class MarketDataEngine:
                 self.last_ce_tick_time = time.time()
 
                 self.latest_ce_ltp = ltp
-                self.ce_ticks.append(tick)
+
+                with self.lock:
+                    self.ce_ticks.append(tick)
 
             elif symbol == self.current_pe_symbol:
 
                 self.last_pe_tick_time = time.time()
 
                 self.latest_pe_ltp = ltp
-                self.pe_ticks.append(tick)
+
+                with self.lock:
+                    self.pe_ticks.append(tick)
 
         except Exception:
 
@@ -1399,7 +1412,7 @@ class MarketDataEngine:
 
             ticks = self.index_ticks.copy()
 
-            self.index_ticks = []
+            self.index_ticks.clear()
 
         if len(ticks) == 0:
             return
@@ -1518,8 +1531,6 @@ class MarketDataEngine:
 
             now = time.time()
             self.last_atm_switch_time = now
-            self.last_ce_tick_time = now
-            self.last_pe_tick_time = now
 
             logger.info(f"[INITIAL ATM] {ce_symbol}")
 
@@ -1620,9 +1631,6 @@ class MarketDataEngine:
 
             self.ce_df = self.ce_df.iloc[0:0]
             self.pe_df = self.pe_df.iloc[0:0]
-
-            self.last_ce_tick_time = now
-            self.last_pe_tick_time = now
 
         logger.info(f"[ATM SWITCH] {old_atm} -> {atm}")
 
@@ -1748,11 +1756,7 @@ class MarketDataEngine:
 
                     logger.error("[WS RECOVERY] Option depth resubscribe failed")
 
-            now = time.time()
-            self.last_index_tick_time = now
-            self.last_ce_tick_time = now
-            self.last_pe_tick_time = now
-            self.last_ws_callback_time = now
+            self.last_ws_callback_time = time.time()
 
             logger.info("[WS RECOVERY] Reconnected and resubscribed")
 
