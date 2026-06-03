@@ -94,12 +94,13 @@ MAX_ROWS = env_int("SENSEX_MAX_ROWS", 5000)
 INDEX_STALE_SECONDS = env_int("SENSEX_INDEX_STALE_SECONDS", 5)
 OPTION_STALE_SECONDS = env_int("SENSEX_OPTION_STALE_SECONDS", 10)
 LOOP_STALE_SECONDS = env_int("SENSEX_LOOP_STALE_SECONDS", 10)
-REGIME_STALE_SECONDS = env_int("SENSEX_REGIME_STALE_SECONDS", 60)
 WS_RECOVERY_STALE_SECONDS = env_int("SENSEX_WS_RECOVERY_STALE_SECONDS", 120)
 WS_RECOVERY_COOLDOWN_SECONDS = env_int("SENSEX_WS_RECOVERY_COOLDOWN_SECONDS", 300)
 LOCK_WAIT_WARN_SECONDS = env_int("SENSEX_LOCK_WAIT_WARN_SECONDS", 2)
 SIGNAL_DATA_MAX_AGE_SECONDS = env_int("SENSEX_SIGNAL_DATA_MAX_AGE_SECONDS", 5)
 SIGNAL_STALE_LOG_INTERVAL_SECONDS = env_int("SENSEX_SIGNAL_STALE_LOG_INTERVAL_SECONDS", 30)
+ATM_SWITCH_COOLDOWN = env_int("SENSEX_ATM_SWITCH_COOLDOWN", 10)
+STRIKE_SIZE = env_int("SENSEX_STRIKE_SIZE", 100)
 
 # =============================================================================
 # STRATEGY 
@@ -731,21 +732,11 @@ class Strategy:
 
         logger.warning(f"[SIGNAL SKIPPED] {reason}")
 
-    def _has_recent_real_rows(self, df, label, min_rows):
+    def _has_enough_rows(self, df, label, min_rows):
 
         if len(df) < min_rows:
 
-            return False, f"{label} has only {len(df)} real rows; need {min_rows}"
-
-        if "has_real_tick" not in df.columns or "is_synthetic" not in df.columns:
-
-            return False, f"{label} dataframe missing data-quality columns"
-
-        latest = df.iloc[-1]
-
-        if not bool(latest["has_real_tick"]) or bool(latest["is_synthetic"]):
-
-            return False, f"{label} latest row is synthetic"
+            return False, f"{label} has only {len(df)} rows; need {min_rows}"
 
         return True, None
 
@@ -753,25 +744,17 @@ class Strategy:
 
         now = time.time()
 
-        snapshot = self.engine.data_freshness_snapshot(now)
-
         stale_feeds = [
             f"{feed.upper()} data stale for {age:.1f}s"
-            for feed, age in snapshot["real_tick_ages"].items()
+            for feed, age in self._feed_ages(now).items()
             if age > SIGNAL_DATA_MAX_AGE_SECONDS
         ]
 
-        stale_bars = [
-            f"{feed.upper()} real bar stale for {age:.1f}s"
-            for feed, age in snapshot["real_bar_ages"].items()
-            if age > SIGNAL_DATA_MAX_AGE_SECONDS
-        ]
+        if stale_feeds:
 
-        if stale_feeds or stale_bars:
+            return False, "; ".join(stale_feeds)
 
-            return False, "; ".join(stale_feeds + stale_bars)
-
-        index_ok, index_reason = self._has_recent_real_rows(
+        index_ok, index_reason = self._has_enough_rows(
             self.engine.get_index_df(),
             "Index",
             max(60, self.Z_WINDOW)
@@ -781,7 +764,7 @@ class Strategy:
 
             return False, index_reason
 
-        ce_ok, ce_reason = self._has_recent_real_rows(
+        ce_ok, ce_reason = self._has_enough_rows(
             self.engine.get_ce_df(),
             "CE",
             self.Z_WINDOW
@@ -791,7 +774,7 @@ class Strategy:
 
             return False, ce_reason
 
-        pe_ok, pe_reason = self._has_recent_real_rows(
+        pe_ok, pe_reason = self._has_enough_rows(
             self.engine.get_pe_df(),
             "PE",
             self.Z_WINDOW
@@ -810,13 +793,6 @@ class Strategy:
     def detect_regime(self):
 
         df = self.engine.get_index_df()
-
-        if "has_real_tick" in df.columns and "is_synthetic" in df.columns:
-
-            df = df[
-                (df["has_real_tick"] == True)
-                & (df["is_synthetic"] == False)
-            ]
 
         if len(df) < 60:
 
@@ -879,13 +855,6 @@ class Strategy:
     # ==============================================================
 
     def compute_zscore(self, option_df):
-
-        if "has_real_tick" in option_df.columns and "is_synthetic" in option_df.columns:
-
-            option_df = option_df[
-                (option_df["has_real_tick"] == True)
-                & (option_df["is_synthetic"] == False)
-            ]
 
         if len(option_df) < self.Z_WINDOW:
 
@@ -1100,13 +1069,6 @@ class Strategy:
 
                         index_df = self.engine.get_index_df()
 
-                        if "has_real_tick" in index_df.columns and "is_synthetic" in index_df.columns:
-
-                            index_df = index_df[
-                                (index_df["has_real_tick"] == True)
-                                & (index_df["is_synthetic"] == False)
-                            ]
-
                         index_return = (
                             index_df["close"]
                             .pct_change()
@@ -1208,62 +1170,18 @@ class Strategy:
 
         pe_age = ages["pe"]
 
-        agg_age = now - self.engine.last_aggregation_time
-
-        df_age = now - self.engine.last_df_growth_time
-
-        index_df_age = now - self.engine.last_index_df_growth_time
-
-        ce_df_age = now - self.engine.last_ce_df_growth_time
-
-        pe_df_age = now - self.engine.last_pe_df_growth_time
-
-        strategy_age = now - self.last_strategy_loop_time
-
-        regime_age = now - self.last_regime_time
-
-        atm_update_age = now - self.engine.last_atm_update_time
-
         callback_age = now - self.engine.last_ws_callback_time
 
-        processed_age = now - self.engine.last_successful_tick_process_time
-
-        position_age = (
-            f"{now - self.entry_time:.1f}s"
-            if self.state == "POSITION_OPEN" and self.entry_time is not None
-            else "N/A"
-        )
-
-        thread_status = self.engine.thread_health_snapshot()
-
-        freshness = self.engine.data_freshness_snapshot(now)
-
         logger.info(
-            f"[HEALTH {health_state}]\n\n"
-            f"Index Real Tick Age: {index_age:.1f}s\n"
-            f"CE Real Tick Age: {ce_age:.1f}s\n"
-            f"PE Real Tick Age: {pe_age:.1f}s\n\n"
+            f"[HEALTH {health_state}]\n"
+            f"State: {self.state}\n"
+            f"ATM: {self.engine.current_atm}\n"
+            f"Position Symbol: {self.position_symbol}\n"
+            f"Index Tick Age: {index_age:.1f}s\n"
+            f"CE Tick Age: {ce_age:.1f}s\n"
+            f"PE Tick Age: {pe_age:.1f}s\n"
             f"Websocket Callback Age: {callback_age:.1f}s\n"
-            f"Successful Tick Processing Age: {processed_age:.1f}s\n"
-            f"Callback Count: {self.engine.ws_callback_count}\n"
-            f"Callback Error Count: {self.engine.ws_callback_error_count}\n\n"
-            f"Aggregation Age: {agg_age:.1f}s\n"
-            f"Real DataFrame Growth Age: {df_age:.1f}s\n"
-            f"Index Real Row Age: {index_df_age:.1f}s\n"
-            f"CE Real Row Age: {ce_df_age:.1f}s\n"
-            f"PE Real Row Age: {pe_df_age:.1f}s\n\n"
-            f"Stale Feeds: {freshness['stale_feeds']}\n"
-            f"Stale Bars: {freshness['stale_bars']}\n\n"
-            f"Strategy Age: {strategy_age:.1f}s\n"
-            f"Regime Age: {regime_age:.1f}s\n\n"
-            f"Position Age: {position_age}\n\n"
-            f"ATM Update Age: {atm_update_age / 60:.1f}m\n\n"
-            f"ATM: {self.engine.current_atm}\n\n"
-            f"State: {self.state}\n\n"
-            f"Threads: {thread_status}\n\n"
-            f"Index Rows: {len(self.engine.index_df)}\n"
-            f"CE Rows: {len(self.engine.ce_df)}\n"
-            f"PE Rows: {len(self.engine.pe_df)}"
+            f"Callback Error Count: {self.engine.ws_callback_error_count}"
         )
 
     # ==============================================================
@@ -1284,19 +1202,9 @@ class Strategy:
 
             pe_age = ages["pe"]
 
-            agg_age = now - self.engine.last_aggregation_time
-
-            df_age = now - self.engine.last_df_growth_time
-
             strategy_age = now - self.last_strategy_loop_time
 
-            regime_age = now - self.last_regime_time
-
             callback_age = now - self.engine.last_ws_callback_time
-
-            processed_age = now - self.engine.last_successful_tick_process_time
-
-            freshness = self.engine.data_freshness_snapshot(now)
 
             if self.state == "POSITION_OPEN":
 
@@ -1326,22 +1234,6 @@ class Strategy:
                     f"No PE tick received for {pe_age:.1f} seconds"
                 )
 
-            if agg_age > LOOP_STALE_SECONDS:
-
-                self._log_health_critical("Aggregation loop stalled")
-
-            if df_age > LOOP_STALE_SECONDS:
-
-                self._log_health_critical("No real market-data rows added to dataframes")
-
-            for feed, is_stale in freshness["stale_bars"].items():
-
-                if is_stale:
-
-                    self._log_health_warning(
-                        f"{feed.upper()} real bar stale for {freshness['real_bar_ages'][feed]:.1f} seconds"
-                    )
-
             if strategy_age > LOOP_STALE_SECONDS:
 
                 self._log_health_critical("Strategy loop stalled")
@@ -1350,18 +1242,6 @@ class Strategy:
 
                 self._log_health_warning(
                     f"Websocket callback has not executed for {callback_age:.1f} seconds"
-                )
-
-            if processed_age > LOOP_STALE_SECONDS:
-
-                self._log_health_warning(
-                    f"No tick successfully processed for {processed_age:.1f} seconds"
-                )
-
-            if regime_age > REGIME_STALE_SECONDS:
-
-                self._log_health_warning(
-                    f"Regime detection has not executed for {REGIME_STALE_SECONDS}+ seconds\n\nRegime Age: {regime_age:.1f}s"
                 )
 
             if health_state == "CRITICAL":
@@ -1394,31 +1274,6 @@ class Strategy:
                 self._log_health_summary(now)
 
                 self.last_health_summary_time = now
-
-            self._log_frozen_market_data("index", self.engine.index_df, "close")
-
-            self._log_frozen_market_data("CE", self.engine.ce_df, "mid_close")
-
-            self._log_frozen_market_data("PE", self.engine.pe_df, "mid_close")
-
-    def _log_frozen_market_data(self, label, df, column_name):
-
-        try:
-
-            if df is None or len(df) < 30:
-                return
-
-            recent = df[column_name].tail(30)
-
-            if recent.nunique(dropna=True) <= 1:
-
-                self._log_health_warning(
-                    f"Frozen {label} market data detected: last 30 close values are unchanged"
-                )
-
-        except Exception:
-
-            logger.exception(f"[HEALTH WARNING] Failed frozen-data check for {label}")
 
 
 # =============================================================================
@@ -1468,16 +1323,6 @@ class MarketDataEngine:
         self.pe_ticks = []
 
         # =====================================================================
-        # PREVIOUS CLOSES
-        # =====================================================================
-
-        self.prev_index_close = None
-
-        self.prev_ce_close = None
-
-        self.prev_pe_close = None
-
-        # =====================================================================
         # INDEX DATAFRAME
         # =====================================================================
 
@@ -1490,10 +1335,7 @@ class MarketDataEngine:
             "low",
             "close",
 
-            "tick_count",
-            "has_real_tick",
-            "is_synthetic",
-            "real_tick_time"
+            "tick_count"
         ])
 
         # =====================================================================
@@ -1519,11 +1361,7 @@ class MarketDataEngine:
 
             "ltp_close",
 
-            "tick_count",
-
-            "has_real_tick",
-            "is_synthetic",
-            "real_tick_time"
+            "tick_count"
         ]
 
         self.ce_df = pd.DataFrame(columns=option_columns)
@@ -1539,6 +1377,8 @@ class MarketDataEngine:
 
         self.freeze_atm = False
 
+        self.last_atm_switch_time = 0
+
         self.last_index_tick_time = time.time()
 
         self.last_ce_tick_time = time.time()
@@ -1547,19 +1387,9 @@ class MarketDataEngine:
 
         self.last_aggregation_time = time.time()
 
-        self.last_df_growth_time = time.time()
-
-        self.last_index_df_growth_time = time.time()
-
-        self.last_ce_df_growth_time = time.time()
-
-        self.last_pe_df_growth_time = time.time()
-
         self.last_atm_update_time = time.time()
 
         self.last_ws_callback_time = time.time()
-
-        self.last_successful_tick_process_time = time.time()
 
         self.last_ws_recovery_time = 0
 
@@ -1568,10 +1398,6 @@ class MarketDataEngine:
         self.ws_callback_error_count = 0
 
         self.ws_recovery_count = 0
-
-        self.last_lock_contention_time = None
-
-        self.last_lock_contention_context = None
 
         # ==========================================================
         # LIVE LTP CACHE
@@ -1595,6 +1421,8 @@ class MarketDataEngine:
         if not self.client.connect():
 
             logger.critical("[WS CONNECT FAILED] Initial websocket connection/authentication failed")
+            self.stop_event.set()
+            return
 
         logger.info("[INFO] Websocket connected and authenticated")
 
@@ -1615,6 +1443,8 @@ class MarketDataEngine:
         ):
 
             logger.critical("[WS SUBSCRIBE FAILED] Index subscription failed")
+            self.stop_event.set()
+            return
 
         logger.info("[INFO] Index subscribed")
 
@@ -1662,12 +1492,6 @@ class MarketDataEngine:
 
             self.pe_ticks.clear()
 
-        self.prev_index_close = None
-        
-        self.prev_ce_close = None
-        
-        self.prev_pe_close = None
-
         self.latest_index_price = None
 
         self.latest_ce_ltp = None
@@ -1680,6 +1504,8 @@ class MarketDataEngine:
         
         self.current_pe_symbol = None
 
+        self.last_atm_switch_time = 0
+
     # =========================================================================
     # CALLBACK
     # =========================================================================
@@ -1689,10 +1515,6 @@ class MarketDataEngine:
         start = time.time()
 
         if not self.lock.acquire(timeout=LOCK_WAIT_WARN_SECONDS):
-
-            self.last_lock_contention_time = time.time()
-
-            self.last_lock_contention_context = context
 
             logger.critical(
                 f"[LOCK CONTENTION] Data lock blocked callback for {LOCK_WAIT_WARN_SECONDS}+s | Context: {context}"
@@ -1727,6 +1549,10 @@ class MarketDataEngine:
             exchange_ts = payload.get("timestamp")
 
             timestamp = pd.to_datetime(exchange_ts)
+
+            if pd.isna(timestamp):
+
+                timestamp = pd.Timestamp.now()
 
             # =================================================================
             # SESSION ROLLOVER
@@ -1764,8 +1590,6 @@ class MarketDataEngine:
                     self.lock.release()
 
                 self.last_index_tick_time = time.time()
-
-                self.last_successful_tick_process_time = time.time()
 
                 return
 
@@ -1835,8 +1659,6 @@ class MarketDataEngine:
 
                 self.last_ce_tick_time = time.time()
 
-                self.last_successful_tick_process_time = time.time()
-
             elif symbol == self.current_pe_symbol:
 
                 self._acquire_data_lock("PE tick append")
@@ -1851,8 +1673,6 @@ class MarketDataEngine:
                     self.lock.release()
 
                 self.last_pe_tick_time = time.time()
-
-                self.last_successful_tick_process_time = time.time()
 
         except Exception:
 
@@ -1948,16 +1768,8 @@ class MarketDataEngine:
 
                 "close": prices[-1],
 
-                "tick_count": len(ticks),
-
-                "has_real_tick": True,
-
-                "is_synthetic": False,
-
-                "real_tick_time": ticks[-1]["timestamp"]
+                "tick_count": len(ticks)
             }
-
-            self.prev_index_close = prices[-1]
 
             self.latest_index_price = prices[-1]
 
@@ -1966,11 +1778,6 @@ class MarketDataEngine:
             self.index_df.loc[len(self.index_df)] = row
 
             self.index_df = self.index_df.iloc[-MAX_ROWS:]
-
-        self.last_df_growth_time = time.time()
-
-        self.last_index_df_growth_time = time.time()
-
 
     # =========================================================================
     # ATM CALCULATION
@@ -1982,22 +1789,37 @@ class MarketDataEngine:
             return None
 
         new_atm = int(
-            round(self.latest_index_price / 100)
-        ) * 100
+            round(self.latest_index_price / STRIKE_SIZE)
+        ) * STRIKE_SIZE
 
         # First ATM initialization
         if self.current_atm is None:
             return new_atm
 
-        # Hysteresis: don't switch unless >50 points away
+        # Hysteresis: don't switch unless price leaves the current strike band.
         if abs(
             self.latest_index_price
             - self.current_atm
-        ) < 50:
+        ) < STRIKE_SIZE / 2:
 
             return self.current_atm
 
         return new_atm
+
+    def _atm_switch_allowed(self):
+
+        if self.current_atm is None:
+            return True
+
+        now = time.time()
+
+        if now - self.last_atm_switch_time >= ATM_SWITCH_COOLDOWN:
+            return True
+
+        if self.latest_index_price is None:
+            return False
+
+        return abs(self.latest_index_price - self.current_atm) >= STRIKE_SIZE
 
     # =========================================================================
     # OPTION SYMBOL BUILDER 
@@ -2031,14 +1853,12 @@ class MarketDataEngine:
 
         if self.current_atm is None:
 
-            self.current_atm = atm
-
-            self.current_ce_symbol = self.build_option_symbol(
+            ce_symbol = self.build_option_symbol(
                 atm,
                 "CE"
             )
 
-            self.current_pe_symbol = self.build_option_symbol(
+            pe_symbol = self.build_option_symbol(
                 atm,
                 "PE"
             )
@@ -2047,19 +1867,30 @@ class MarketDataEngine:
                 [
                     {
                         "exchange": OPTION_EXCHANGE,
-                        "symbol": self.current_ce_symbol
+                        "symbol": ce_symbol
                     },
                     {
                         "exchange": OPTION_EXCHANGE,
-                        "symbol": self.current_pe_symbol
+                        "symbol": pe_symbol
                     }
                 ],
                 on_data_received=self.on_tick
             ):
 
                 logger.critical("[INITIAL ATM] Option depth subscription failed")
+                return
 
-            self.last_atm_update_time = time.time()
+            self.current_atm = atm
+
+            self.current_ce_symbol = ce_symbol
+
+            self.current_pe_symbol = pe_symbol
+
+            now = time.time()
+
+            self.last_atm_update_time = now
+            self.last_ce_tick_time = now
+            self.last_pe_tick_time = now
 
             logger.info(f"[INITIAL ATM] {self.current_ce_symbol}")
 
@@ -2068,7 +1899,8 @@ class MarketDataEngine:
         if atm == self.current_atm:
             return
 
-        logger.info(f"[ATM SWITCH] {self.current_atm} -> {atm}")
+        if not self._atm_switch_allowed():
+            return
 
         old_instruments = [
 
@@ -2083,32 +1915,26 @@ class MarketDataEngine:
             }
         ]
 
-        self.current_atm = atm
-
-        self.current_ce_symbol = (
-            self.build_option_symbol(
-                atm,
-                "CE"
-            )
+        new_ce_symbol = self.build_option_symbol(
+            atm,
+            "CE"
         )
 
-        self.current_pe_symbol = (
-            self.build_option_symbol(
-                atm,
-                "PE"
-            )
+        new_pe_symbol = self.build_option_symbol(
+            atm,
+            "PE"
         )
 
         new_instruments = [
 
             {
                 "exchange": OPTION_EXCHANGE,
-                "symbol": self.current_ce_symbol
+                "symbol": new_ce_symbol
             },
 
             {
                 "exchange": OPTION_EXCHANGE,
-                "symbol": self.current_pe_symbol
+                "symbol": new_pe_symbol
             }
         ]
 
@@ -2142,6 +1968,15 @@ class MarketDataEngine:
             ):
 
                 logger.critical(f"[ATM SWITCH] Failed to subscribe new instruments: {to_sub}")
+                return
+
+        old_atm = self.current_atm
+
+        self.current_atm = atm
+
+        self.current_ce_symbol = new_ce_symbol
+
+        self.current_pe_symbol = new_pe_symbol
 
         if to_unsub:
 
@@ -2153,7 +1988,11 @@ class MarketDataEngine:
             else:
                 logger.error(f"Failed to unsubscribe from old instruments: {to_unsub}")
 
-        self.last_atm_update_time = time.time()
+        now = time.time()
+
+        self.last_atm_update_time = now
+
+        self.last_atm_switch_time = now
 
         with self.lock:
 
@@ -2167,7 +2006,13 @@ class MarketDataEngine:
 
             self.pe_df = self.pe_df.iloc[0:0]
 
-        logger.info(f"[NEW ATM] {self.current_ce_symbol}")
+            self.last_ce_tick_time = now
+            self.last_pe_tick_time = now
+
+        logger.info(
+            f"[ATM SWITCH] {old_atm} -> {self.current_atm} | "
+            f"{self.current_ce_symbol}, {self.current_pe_symbol}"
+        )
 
     # =========================================================================
     # OPTION AGGREGATION
@@ -2224,26 +2069,8 @@ class MarketDataEngine:
 
                 "ltp_close": ticks[-1]["ltp"],
 
-                "tick_count": len(ticks),
-
-                "has_real_tick": True,
-
-                "is_synthetic": False,
-
-                "real_tick_time": ticks[-1]["timestamp"]
+                "tick_count": len(ticks)
             }
-
-            prev_close_attr = (
-                "prev_ce_close"
-                if option_type == "CE"
-                else "prev_pe_close"
-            )
-
-            setattr(
-                self,
-                prev_close_attr,
-                mids[-1]
-            )
 
         with self.lock:
 
@@ -2254,16 +2081,6 @@ class MarketDataEngine:
             current_df = current_df.iloc[-MAX_ROWS:]
 
             setattr(self, df_name, current_df)
-
-        self.last_df_growth_time = time.time()
-
-        if option_type == "CE":
-
-            self.last_ce_df_growth_time = time.time()
-
-        else:
-
-            self.last_pe_df_growth_time = time.time()
 
     # =========================================================================
     # SAFE DATA ACCESS
@@ -2286,65 +2103,6 @@ class MarketDataEngine:
         with self.lock:
 
             return self.pe_df.copy()
-
-    def data_freshness_snapshot(self, now=None):
-
-        if now is None:
-
-            now = time.time()
-
-        real_tick_ages = {
-            "index": now - self.last_index_tick_time,
-            "ce": now - self.last_ce_tick_time,
-            "pe": now - self.last_pe_tick_time
-        }
-
-        real_bar_ages = {
-            "index": now - self.last_index_df_growth_time,
-            "ce": now - self.last_ce_df_growth_time,
-            "pe": now - self.last_pe_df_growth_time
-        }
-
-        stale_feeds = {
-            "index": real_tick_ages["index"] > SIGNAL_DATA_MAX_AGE_SECONDS,
-            "ce": real_tick_ages["ce"] > SIGNAL_DATA_MAX_AGE_SECONDS,
-            "pe": real_tick_ages["pe"] > SIGNAL_DATA_MAX_AGE_SECONDS
-        }
-
-        stale_bars = {
-            "index": real_bar_ages["index"] > SIGNAL_DATA_MAX_AGE_SECONDS,
-            "ce": real_bar_ages["ce"] > SIGNAL_DATA_MAX_AGE_SECONDS,
-            "pe": real_bar_ages["pe"] > SIGNAL_DATA_MAX_AGE_SECONDS
-        }
-
-        return {
-            "real_tick_ages": real_tick_ages,
-            "real_bar_ages": real_bar_ages,
-            "stale_feeds": stale_feeds,
-            "stale_bars": stale_bars
-        }
-
-    def thread_health_snapshot(self):
-
-        lock_free = self.lock.acquire(blocking=False)
-
-        if lock_free:
-
-            self.lock.release()
-
-        ws_thread = getattr(self.client, "ws_thread", None)
-
-        reconnect_thread = getattr(self.client, "_reconnect_thread", None)
-
-        return {
-            "aggregation": bool(self.aggregation_thread and self.aggregation_thread.is_alive()),
-            "websocket": bool(ws_thread and ws_thread.is_alive()),
-            "openalgo_reconnect": bool(reconnect_thread and reconnect_thread.is_alive()),
-            "client_connected": bool(getattr(self.client, "connected", False)),
-            "client_authenticated": bool(getattr(self.client, "authenticated", False)),
-            "data_lock_free": lock_free,
-            "last_lock_contention_context": self.last_lock_contention_context
-        }
 
     def _subscription_instruments(self):
 
@@ -2409,8 +2167,7 @@ class MarketDataEngine:
                 f"Reason: {reason} | "
                 f"Index Age: {index_age:.1f}s | "
                 f"CE Age: {ce_age:.1f}s | "
-                f"PE Age: {pe_age:.1f}s | "
-                f"Thread Snapshot: {self.thread_health_snapshot()}"
+                f"PE Age: {pe_age:.1f}s"
             )
 
             self.recover_websocket()
