@@ -1,14 +1,15 @@
 // =============================================================================
-// QUANT TERMINAL: SYNCHRONIZATION MODULE
+// QUANT TERMINAL: SYNCHRONIZATION & EVENT NAVIGATION MODULE
 // =============================================================================
 
 window.QuantTerminal = window.QuantTerminal || {};
 
 window.QuantTerminal.isLoadingMore = false;
+window.QuantTerminal.pendingJumpEpoch = null;
 
 window.QuantTerminal.initSync = function() {
-    const indexChart = window.QuantTerminal.indexChart;
-    const optionsChart = window.QuantTerminal.optionsChart;
+    const indexChart = window.QuantTerminal.ChartManager.indexChart;
+    const optionsChart = window.QuantTerminal.ChartManager.optionsChart;
 
     if (!indexChart || !optionsChart) return;
 
@@ -59,9 +60,10 @@ window.QuantTerminal.initSync = function() {
 // =============================================================================
 
 window.QuantTerminal.checkWindowLoading = function() {
-    if (!window.QuantTerminal.indexChart) return;
+    const mgr = window.QuantTerminal.ChartManager;
+    if (!mgr.indexChart) return;
 
-    const timeScale = window.QuantTerminal.indexChart.timeScale();
+    const timeScale = mgr.indexChart.timeScale();
     const visibleRange = timeScale.getVisibleRange();
     if (!visibleRange || !visibleRange.from || !visibleRange.to) return;
 
@@ -75,13 +77,11 @@ window.QuantTerminal.checkWindowLoading = function() {
     let needsUpdate = false;
 
     if (visibleRange.from < loadedStart + buffer) {
-        // Extend backwards by 15 minutes
         newStart = loadedStart - 900;
         needsUpdate = true;
     }
 
     if (visibleRange.to > loadedEnd - buffer) {
-        // Extend forwards by 15 minutes
         newEnd = loadedEnd + 900;
         needsUpdate = true;
     }
@@ -97,3 +97,51 @@ window.QuantTerminal.checkWindowLoading = function() {
         }
     }
 };
+
+// =============================================================================
+// DASH CLIENTSIDE CALLBACK INTERFACES
+// =============================================================================
+
+window.dash_clientside = window.dash_clientside || {};
+window.dash_clientside.clientside = Object.assign(window.dash_clientside.clientside || {}, {
+    
+    // Jump to specific timestamp and center viewport
+    jumpToTime: function(jumpTimestamp) {
+        if (!jumpTimestamp) return false;
+        const epochSec = parseInt(jumpTimestamp);
+        
+        const [loadedStart, loadedEnd] = window.QuantTerminal.loadedRange;
+        const mgr = window.QuantTerminal.ChartManager;
+        if (!mgr.indexChart) return false;
+
+        const timeScale = mgr.indexChart.timeScale();
+        const visibleRange = timeScale.getVisibleRange();
+        const span = visibleRange ? (visibleRange.to - visibleRange.from) : 900;
+        const half = Math.floor(span / 2);
+
+        // Check if jump target falls outside currently loaded memory segment
+        if (loadedStart === null || loadedEnd === null || epochSec < loadedStart || epochSec > loadedEnd) {
+            console.log(`[QuantTerminal] Jump target ${epochSec} outside cache. Requesting range...`);
+            
+            const newStart = epochSec - 900;
+            const newEnd = epochSec + 900;
+            
+            window.QuantTerminal.isLoadingMore = true;
+            window.QuantTerminal.pendingJumpEpoch = epochSec;
+
+            // Trigger Python callback
+            const trigger = document.getElementById("requested-range-trigger");
+            if (trigger) {
+                trigger.value = JSON.stringify([newStart, newEnd]);
+                trigger.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        } else {
+            // Target is already loaded. Shift viewport immediately.
+            timeScale.setVisibleRange({
+                from: epochSec - half,
+                to: epochSec + half
+            });
+        }
+        return true;
+    }
+});
