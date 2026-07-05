@@ -26,7 +26,6 @@
 import sys
 from datetime import time, datetime
 from pathlib import Path
-from collections import Counter
 
 import polars as pl
 
@@ -335,109 +334,6 @@ def validate_consistency(options_df, index_df, out):
 
 
 # =============================================================================
-# ANALYSIS — CONTRACT COVERAGE
-# =============================================================================
-
-def contract_coverage_analysis(df, out):
-    """Per-contract coverage of the full 09:15:00–15:30:00 trading session.
-
-    Informational only — gaps are expected when no ticks arrive for a contract.
-    """
-
-    out("")
-    out("CONTRACT COVERAGE ANALYSIS")
-
-    # Derive the session date from the first timestamp in the data
-    date_str = df.get_column("timestamp")[0].strftime("%Y-%m-%d")
-    session_start = datetime.strptime(f"{date_str} 09:15:00", "%Y-%m-%d %H:%M:%S")
-    session_end   = datetime.strptime(f"{date_str} 15:30:00", "%Y-%m-%d %H:%M:%S")
-
-    expected_series = pl.datetime_range(
-        session_start, session_end, interval="1s", eager=True
-    )
-    expected_set = set(expected_series.to_list())
-    expected_count = len(expected_set)
-
-    contracts = sorted(df.get_column("contract_symbol").unique().to_list())
-
-    # Accumulate summary rows for the table printed at the end
-    summary = []  # (contract, expected, actual, missing, coverage_pct)
-
-    for symbol in contracts:
-
-        sub = (
-            df.filter(pl.col("contract_symbol") == symbol)
-            .get_column("timestamp")
-            .dt.truncate("1s")
-            .unique()
-            .sort()
-        )
-        actual_set = set(sub.to_list())
-        missing_set = expected_set - actual_set
-        actual_count  = len(actual_set)
-        missing_count = len(missing_set)
-        coverage_pct  = (actual_count / expected_count * 100) if expected_count > 0 else 0.0
-
-        summary.append((symbol, expected_count, actual_count, missing_count, coverage_pct))
-
-        out("")
-        out(f"  {symbol}")
-        out(f"    Expected seconds:    {expected_count}")
-        out(f"    Actual seconds:      {actual_count}")
-        out(f"    Missing seconds:     {missing_count}")
-        out(f"    Coverage:            {coverage_pct:.2f}%")
-
-        if missing_count == 0:
-            continue
-
-        # Gap-length distribution for this contract
-        missing_sorted = sorted(missing_set)
-        diffs = [
-            int((missing_sorted[i] - missing_sorted[i - 1]).total_seconds())
-            for i in range(1, len(missing_sorted))
-        ]
-        gap_lengths = []
-        run = 1
-        for d in diffs:
-            if d == 1:
-                run += 1
-            else:
-                gap_lengths.append(run)
-                run = 1
-        gap_lengths.append(run)
-        gap_counts = Counter(gap_lengths)
-
-        out("")
-        out("    Gap Length Distribution:")
-        for length in sorted(gap_counts):
-            label = f"{length} second gap" if length == 1 else f"{length} second gaps"
-            out(f"      {label:<22} {gap_counts[length]}")
-
-        # First 10 missing timestamps for this contract
-        out("")
-        out("    First 10 missing timestamps:")
-        for ts in missing_sorted[:10]:
-            out(f"      {ts.strftime('%Y-%m-%d %H:%M:%S')}")
-
-    # Summary table — sorted by lowest coverage first
-    out("")
-    out("  " + "-" * 75)
-    out("  SUMMARY TABLE  (sorted by coverage ascending)")
-    out("  " + "-" * 75)
-    out(
-        f"  {'Contract':<32} {'Expected':>9} {'Actual':>9}"
-        f" {'Missing':>9} {'Coverage':>10}"
-    )
-    out("  " + "-" * 75)
-    for symbol, exp, act, mis, cov in sorted(summary, key=lambda r: r[4]):
-        out(
-            f"  {symbol:<32} {exp:>9} {act:>9}"
-            f" {mis:>9} {cov:>9.2f}%"
-        )
-    out("  " + "-" * 75)
-
-
-# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -526,12 +422,6 @@ def main():
         else:
             index_df = convert_to_ist(raw_index)
             validate_consistency(options_df, index_df, out)
-
-    # -----------------------------------------------------------------
-    # CONTRACT COVERAGE ANALYSIS
-    # -----------------------------------------------------------------
-
-    contract_coverage_analysis(options_df, out)
 
     out("")
     out("=" * 59)

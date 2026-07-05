@@ -9,4 +9,8 @@
 *Resources
 *.log
 *.png
+<<<<<<< HEAD
 *.pdf
+=======
+*.txt
+>>>>>>> 90b94ea (Added data analysis)

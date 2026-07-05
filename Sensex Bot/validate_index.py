@@ -15,12 +15,11 @@
 #   - ATM rounding (mod 100)
 #   - Missing session seconds
 #   - Top 20 largest index moves (diagnostic)
-#   - Missing timestamp analysis (full session grid vs actual)
 #
 # =============================================================================
 
 import sys
-from datetime import time, datetime, date
+from datetime import time, datetime
 from pathlib import Path
 
 import polars as pl
@@ -227,87 +226,6 @@ def diagnostics_index(df, out):
 
 
 # =============================================================================
-# ANALYSIS — MISSING TIMESTAMPS (INDEX)
-# =============================================================================
-
-def missing_timestamp_analysis(df, out):
-    """Compare actual index timestamps against full 09:15:00–15:30:00 session grid.
-
-    Informational only — missing seconds are expected when no ticks arrive.
-    """
-
-    out("")
-    out("MISSING TIMESTAMP ANALYSIS")
-
-    # Build expected 1-second grid for the full trading session
-    date_str = df.get_column("timestamp")[0].strftime("%Y-%m-%d")
-    session_start = datetime.strptime(f"{date_str} 09:15:00", "%Y-%m-%d %H:%M:%S")
-    session_end   = datetime.strptime(f"{date_str} 15:30:00", "%Y-%m-%d %H:%M:%S")
-
-    expected_series = pl.datetime_range(
-        session_start, session_end, interval="1s", eager=True
-    )
-    expected_set = set(expected_series.to_list())
-
-    # Actual unique timestamps truncated to 1-second resolution
-    actual_series = df.get_column("timestamp").dt.truncate("1s").unique().sort()
-    actual_set = set(actual_series.to_list())
-
-    missing_set = expected_set - actual_set
-    expected_count = len(expected_set)
-    actual_count   = len(actual_set)
-    missing_count  = len(missing_set)
-    coverage_pct   = (actual_count / expected_count * 100) if expected_count > 0 else 0.0
-
-    out(f"  Session:               09:15:00 – 15:30:00 IST")
-    out(f"  Expected seconds:      {expected_count}")
-    out(f"  Actual seconds:        {actual_count}")
-    out(f"  Missing seconds:       {missing_count}")
-    out(f"  Coverage:              {coverage_pct:.2f}%")
-
-    if missing_count == 0:
-        return
-
-    # Gap-length distribution
-    # Sort missing timestamps and compute consecutive run lengths
-    missing_sorted = sorted(missing_set)
-    missing_pl = pl.Series(missing_sorted)
-
-    # Compute differences in seconds between consecutive missing timestamps
-    diffs = [
-        int((missing_sorted[i] - missing_sorted[i - 1]).total_seconds())
-        for i in range(1, len(missing_sorted))
-    ]
-
-    # Split into runs: a new run starts whenever diff > 1
-    gap_lengths = []
-    run = 1
-    for d in diffs:
-        if d == 1:
-            run += 1
-        else:
-            gap_lengths.append(run)
-            run = 1
-    gap_lengths.append(run)
-
-    # Count occurrences of each gap length
-    from collections import Counter
-    gap_counts = Counter(gap_lengths)
-
-    out("")
-    out("  Gap Length Distribution:")
-    for length in sorted(gap_counts):
-        label = f"{length} second gap" if length == 1 else f"{length} second gaps"
-        out(f"    {label:<22} {gap_counts[length]}")
-
-    # First 20 missing timestamps
-    out("")
-    out("  First 20 missing timestamps:")
-    for ts in missing_sorted[:20]:
-        out(f"    {ts.strftime('%Y-%m-%d %H:%M:%S')}")
-
-
-# =============================================================================
 # VALIDATION — ATM SWITCHES
 # =============================================================================
 
@@ -376,7 +294,6 @@ def main():
     # -----------------------------------------------------------------
 
     index_dir = DAY_DIR / "index"
-    index_df = None
 
     if not index_dir.exists():
         out("")
@@ -439,13 +356,6 @@ def main():
             out(f"  IST max:               {ist_ats.max()}")
 
             validate_atm_switches(atm_df, out)
-
-    # -----------------------------------------------------------------
-    # MISSING TIMESTAMP ANALYSIS — INDEX
-    # -----------------------------------------------------------------
-
-    if index_df is not None:
-        missing_timestamp_analysis(index_df, out)
 
     out("")
     out("=" * 59)
