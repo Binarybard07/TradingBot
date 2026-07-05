@@ -60,6 +60,11 @@ BASE_DIR = Path("/home/ubuntu/TradingBot/Sensex Bot/data")
 
 MAX_ROWS_IN_MEMORY = 5000
 
+WS_STALE_THRESHOLD = 5
+WS_RECOVERY_COOLDOWN = 60
+MAX_FEED_SILENCE = 5
+HEALTH_SUMMARY_INTERVAL = 60
+
 LOCAL_TIMEZONE = "Asia/Kolkata"
 TIMESTAMP_UNIT = "ms"
 
@@ -117,6 +122,18 @@ class SensexCollector:
 
         self.current_date = datetime.now().date()
         self.part_counters = {}
+
+        # Websocket health tracking
+        self.last_ws_callback_time = time.time()
+        self.last_ws_recovery_time = 0
+        self.last_index_tick_time = time.time()
+        self.last_option_tick_times = {}
+
+        self.recovery_lock = threading.Lock()
+        self.recovery_count = 0
+        self.last_health_summary_time = time.time()
+
+        self._health_thread = None
 
         self._ensure_day_folder()
 
@@ -224,13 +241,16 @@ class SensexCollector:
 
         threading.Thread(
             target=self.aggregation_loop,
+            name="collector-aggregation",
             daemon=True
         ).start()
 
-        threading.Thread(
+        self._health_thread = threading.Thread(
             target=self.health_loop,
+            name="collector-health",
             daemon=True
-        ).start()
+        )
+        self._health_thread.start()
 
         logger.info("Collector started")
 
@@ -240,6 +260,8 @@ class SensexCollector:
     # -------------------------------------------------------------------------
 
     def on_tick(self, message):
+
+        self.last_ws_callback_time = time.time()
 
         try:
 
@@ -266,6 +288,7 @@ class SensexCollector:
                     ltp = float(payload.get("ltp", 0))
 
                     self.latest_index_price = ltp
+                    self.last_index_tick_time = time.time()
 
                     self.index_ticks.append(
                         {
@@ -299,6 +322,7 @@ class SensexCollector:
                 }
 
                 self.option_tick_buffers.setdefault(symbol, []).append(tick)
+                self.last_option_tick_times[symbol] = time.time()
 
         except Exception:
             logger.exception("Tick processing failed")
@@ -336,28 +360,203 @@ class SensexCollector:
 
     def health_loop(self):
 
-        while not self.stop_event.is_set():
-            self.stop_event.wait(60)
+        while not self.stop_event.wait(WS_STALE_THRESHOLD):
 
-            if self.stop_event.is_set():
-                break
+            now = time.time()
+
+            callback_age = now - self.last_ws_callback_time
+            index_age = now - self.last_index_tick_time
 
             with self.lock:
-                option_ticks = sum(len(ticks) for ticks in self.option_tick_buffers.values())
+                option_ages = {
+                    sym: now - self.last_option_tick_times.get(sym, now)
+                    for sym in self.subscribed_symbols
+                }
+
+            worst_option_sym = None
+            worst_option_age = 0.0
+
+            for sym, age in option_ages.items():
+                if age > worst_option_age:
+                    worst_option_age = age
+                    worst_option_sym = sym
+
+            # ---- Websocket callback stale → recovery ----
+
+            if callback_age > WS_STALE_THRESHOLD:
+
+                if now - self.last_ws_recovery_time > WS_RECOVERY_COOLDOWN:
+
+                    logger.warning(
+                        "[WS RECOVERY] No callbacks for %.0fs "
+                        "(index %.0fs, worst option %.0fs %s)",
+                        callback_age, index_age,
+                        worst_option_age,
+                        worst_option_sym or "—"
+                    )
+
+                    self.recover_websocket()
+
+            # ---- Individual feed warnings (no spam) ----
+
+            elif (
+                index_age > MAX_FEED_SILENCE
+                or worst_option_age > MAX_FEED_SILENCE
+            ):
+
+                stale_feeds = []
+
+                if index_age > MAX_FEED_SILENCE:
+                    stale_feeds.append(f"index={index_age:.0f}s")
+
+                for sym, age in option_ages.items():
+                    if age > MAX_FEED_SILENCE:
+                        stale_feeds.append(f"{sym}={age:.0f}s")
+
+                logger.warning(
+                    "[HEALTH] Stale feeds — %s",
+                    ", ".join(stale_feeds)
+                )
+
+            # ---- Periodic health summary ----
+
+            if now - self.last_health_summary_time >= HEALTH_SUMMARY_INTERVAL:
+
+                self.last_health_summary_time = now
+
+                with self.lock:
+                    subscribed_list = sorted(self.subscribed_symbols)
+                    atm = self.current_atm
+                    option_tick_count = sum(
+                        len(ticks)
+                        for ticks in self.option_tick_buffers.values()
+                    )
+                    buf_index = len(self.index_buffer)
+                    buf_options = len(self.options_buffer)
+                    buf_atm = len(self.atm_switch_buffer)
 
                 logger.info(
-                    "HEALTH | date=%s | atm=%s | subscribed=%d | index_ticks=%d | "
-                    "option_ticks=%d | buffered_index=%d | buffered_options=%d | "
-                    "buffered_atm_switches=%d",
-                    self.current_date,
-                    self.current_atm,
-                    len(self.subscribed_symbols),
-                    len(self.index_ticks),
-                    option_ticks,
-                    len(self.index_buffer),
-                    len(self.options_buffer),
-                    len(self.atm_switch_buffer)
+                    "HEALTH | atm=%s | subscribed=%s | "
+                    "callback_age=%.1fs | index_age=%.1fs | "
+                    "worst_option_age=%.1fs (%s) | "
+                    "buffers=(idx=%d, opt=%d, atm=%d) | "
+                    "recoveries=%d",
+                    atm,
+                    subscribed_list,
+                    callback_age,
+                    index_age,
+                    worst_option_age,
+                    worst_option_sym or "—",
+                    buf_index,
+                    buf_options,
+                    buf_atm,
+                    self.recovery_count
                 )
+
+    # -------------------------------------------------------------------------
+
+    def recover_websocket(self):
+
+        if self.stop_event.is_set():
+            return
+
+        now = time.time()
+
+        if now - self.last_ws_recovery_time < WS_RECOVERY_COOLDOWN:
+            return
+
+        if not self.recovery_lock.acquire(blocking=False):
+            return
+
+        try:
+
+            self.last_ws_recovery_time = time.time()
+            self.recovery_count += 1
+            attempt = self.recovery_count
+
+            logger.warning(
+                "[WS RECOVERY #%d] Starting...", attempt
+            )
+
+            # 1. Disconnect
+
+            try:
+                self.client.disconnect()
+            except Exception:
+                logger.exception("[WS RECOVERY] Disconnect failed")
+
+            # 2. Reconnect
+
+            try:
+                if not self.client.connect():
+                    logger.error("[WS RECOVERY #%d] Reconnect failed", attempt)
+                    return
+            except Exception:
+                logger.exception("[WS RECOVERY #%d] Reconnect exception", attempt)
+                return
+
+            # 3. Resubscribe index LTP
+
+            try:
+                if not self.client.subscribe_ltp(
+                    [{"exchange": INDEX_EXCHANGE, "symbol": INDEX_SYMBOL}],
+                    on_data_received=self.on_tick
+                ):
+                    logger.error(
+                        "[WS RECOVERY #%d] Index resubscribe failed", attempt
+                    )
+                    return
+            except Exception:
+                logger.exception(
+                    "[WS RECOVERY #%d] Index resubscribe exception", attempt
+                )
+                return
+
+            # 4. Snapshot subscribed state and resubscribe options
+
+            with self.lock:
+                symbols_snapshot = tuple(self.subscribed_symbols)
+                current_atm = self.current_atm
+
+            if symbols_snapshot:
+
+                try:
+                    if not self.client.subscribe_depth(
+                        [
+                            {"exchange": OPTION_EXCHANGE, "symbol": s}
+                            for s in symbols_snapshot
+                        ],
+                        on_data_received=self.on_tick
+                    ):
+                        logger.error(
+                            "[WS RECOVERY #%d] Option resubscribe failed "
+                            "(atm=%s, symbols=%d)",
+                            attempt, current_atm, len(symbols_snapshot)
+                        )
+                        return
+                except Exception:
+                    logger.exception(
+                        "[WS RECOVERY #%d] Option resubscribe exception",
+                        attempt
+                    )
+                    return
+
+            # 5. Reset only callback timestamp — feed timestamps
+            #    are updated exclusively by real market ticks
+
+            self.last_ws_callback_time = time.time()
+
+            logger.info(
+                "[WS RECOVERY #%d] Complete — "
+                "atm=%s, restored %d option subs",
+                attempt, current_atm, len(symbols_snapshot)
+            )
+
+        except Exception:
+            logger.exception("[WS RECOVERY] Unexpected failure")
+
+        finally:
+            self.recovery_lock.release()
 
     # -------------------------------------------------------------------------
 
@@ -592,6 +791,11 @@ class SensexCollector:
 
         self.stop_event.set()
 
+        # Wait for health thread to exit
+        if self._health_thread and self._health_thread.is_alive():
+            self._health_thread.join(timeout=10)
+
+        # Flush all buffered data
         self.flush_all()
 
         try:
@@ -626,7 +830,10 @@ class SensexCollector:
         except Exception:
             pass
 
-        logger.info("Shutdown complete")
+        logger.info(
+            "Shutdown complete | recoveries=%d",
+            self.recovery_count
+        )
 
 
 if __name__ == "__main__":
