@@ -69,7 +69,7 @@ OPTION_EXCHANGE = "BFO"
 
 INDEX_SYMBOL = "SENSEX"
 
-EXPIRY = "04JUN26"
+EXPIRY = "09JUL26"
 
 # =============================================================================
 # SETTINGS
@@ -1004,15 +1004,34 @@ class Strategy:
                     f"ATM: {self.engine.current_atm} | State: {self.state}"
                 )
 
-            # Periodic summary
-            if now - self.last_health_summary_time >= 1800:
+            # State snapshot every 60s
+            if now - self.last_health_summary_time >= 60:
 
                 self.last_health_summary_time = now
 
+                slope = f"{self.slope:.4f}" if self.slope is not None else "—"
+                rvs = f"{self.rv_short:.6f}" if self.rv_short is not None else "—"
+                rvl = f"{self.rv_long:.6f}" if self.rv_long is not None else "—"
+
                 logger.info(
-                    f"[HEALTH] ATM: {self.engine.current_atm} | State: {self.state} | "
-                    f"Index: {len(self.engine.index_df)} rows | "
-                    f"CE: {len(self.engine.ce_df)} rows | PE: {len(self.engine.pe_df)} rows"
+                    f"[STATE] "
+                    f"State={self.state} | "
+                    f"Regime={self.regime} | "
+                    f"ATM={self.engine.current_atm} | "
+                    f"CE={self.engine.current_ce_symbol} | "
+                    f"PE={self.engine.current_pe_symbol} | "
+                    f"Index ltp={self.engine.latest_index_price} | "
+                    f"CE ltp={self.engine.latest_ce_ltp} | "
+                    f"PE ltp={self.engine.latest_pe_ltp} | "
+                    f"Pos={self.position_symbol} | "
+                    f"IdxAge={index_age:.1f}s | "
+                    f"CEAge={ce_age:.1f}s | "
+                    f"PEAge={pe_age:.1f}s | "
+                    f"CbAge={callback_age:.1f}s | "
+                    f"Rows=({len(self.engine.index_df)},{len(self.engine.ce_df)},{len(self.engine.pe_df)}) | "
+                    f"Slope={slope} | "
+                    f"RVS={rvs} | "
+                    f"RVL={rvl}"
                 )
 
 
@@ -1276,6 +1295,8 @@ class MarketDataEngine:
 
                     "ltp": ltp
                 }
+
+                logger.debug(f"[TICK] {symbol} | LTP: {ltp}")
 
                 with self.lock:
                     self.index_ticks.append(tick)

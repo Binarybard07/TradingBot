@@ -1,0 +1,119 @@
+===========================================================
+VALIDATE OPTIONS — 2026-06-04
+Generated: 2026-06-05 10:59:05
+===========================================================
+
+TIMESTAMP DIAGNOSTICS — OPTIONS
+  Raw min:               2026-06-04 03:44:02
+  Raw max:               2026-06-04 09:56:27
+  IST min:               2026-06-04 09:14:02
+  IST max:               2026-06-04 15:26:27
+
+OPTIONS DATA
+  Rows:                  125067
+  Schema:                PASS
+
+  Nulls:
+    timestamp            0
+    contract_symbol      0
+    strike               0
+    option_type          0
+    distance_steps       0
+    atm_snapshot         0
+    expiry               0
+    mid_open             0
+    mid_high             0
+    mid_low              0
+    mid_close            0
+    spread_avg           0
+    best_bid             0
+    best_ask             0
+    best_bid_qty         0
+    best_ask_qty         0
+    ltp_close            0
+    tick_count           0
+
+  Duplicate keys:        0
+  Outside trading hours: 6
+
+  option_type values:    ['CE', 'PE']
+  distance_steps values: [-1, 0, 1]
+  strike % 100:          0
+
+  Negatives:
+    mid_open             0
+    mid_high             0
+    mid_low              0
+    mid_close            0
+    spread_avg           0
+    best_bid             0
+    best_ask             0
+    ltp_close            0
+
+  Zeros:
+    mid_open             10
+    mid_high             6
+    mid_low              10
+    mid_close            6
+    best_bid             19
+    best_ask             6
+    ltp_close            0
+
+  mid_low > mid_high:    0
+  best_bid > best_ask:   0
+
+DIAGNOSTICS — TOP 20 OPTION MOVES
+  timestamp                    contract_symbol                 mid_close       move
+  2026-06-04 09:15:01          SENSEX04JUN2674000CE               184.43    -148.90
+  2026-06-04 13:14:18          SENSEX04JUN2674000CE               206.95    -100.75
+  2026-06-04 09:15:04          SENSEX04JUN2673800CE               270.20     -93.57
+  2026-06-04 13:15:18          SENSEX04JUN2673900CE               214.75     -92.75
+  2026-06-04 13:12:16          SENSEX04JUN2674100CE               204.68     -89.77
+  2026-06-04 14:35:58          SENSEX04JUN2674600CE                30.65     -75.93
+  2026-06-04 14:35:58          SENSEX04JUN2674600PE               172.82     -64.20
+  2026-06-04 09:15:01          SENSEX04JUN2674000PE               306.52     +55.62
+  2026-06-04 09:15:01          SENSEX04JUN2673900PE               248.93     +55.28
+  2026-06-04 09:36:37          SENSEX04JUN2674000CE               329.38     +54.17
+  2026-06-04 14:00:27          SENSEX04JUN2674400PE               188.32     -52.58
+  2026-06-04 09:15:04          SENSEX04JUN2673800PE               207.60     +52.47
+  2026-06-04 14:49:38          SENSEX04JUN2674300CE               158.75     -51.90
+  2026-06-04 09:40:51          SENSEX04JUN2673900CE               280.92     -50.68
+  2026-06-04 09:31:28          SENSEX04JUN2673900CE               317.98     -50.17
+  2026-06-04 13:15:18          SENSEX04JUN2673900PE                95.45     -49.85
+  2026-06-04 14:01:47          SENSEX04JUN2674500PE               186.45     -48.20
+  2026-06-04 09:16:23          SENSEX04JUN2674100PE               291.82     -48.13
+  2026-06-04 09:31:49          SENSEX04JUN2674200PE               313.32     +47.90
+  2026-06-04 13:14:18          SENSEX04JUN2674000PE                96.50     -47.43
+
+CONSISTENCY vs INDEX
+  Matched rows:          118483
+  Unmatched rows:        6584
+  Match percentage:      94.74%
+
+  Unmatched unique ts:   1167
+  First 20 unmatched timestamps:
+    2026-06-04 09:14:02
+    2026-06-04 09:16:43
+    2026-06-04 09:16:49
+    2026-06-04 09:17:40
+    2026-06-04 09:19:21
+    2026-06-04 09:21:54
+    2026-06-04 09:23:38
+    2026-06-04 09:23:40
+    2026-06-04 09:23:45
+    2026-06-04 09:23:51
+    2026-06-04 09:23:56
+    2026-06-04 09:23:58
+    2026-06-04 09:24:00
+    2026-06-04 09:24:02
+    2026-06-04 09:24:14
+    2026-06-04 09:24:32
+    2026-06-04 09:25:33
+    2026-06-04 09:25:45
+    2026-06-04 09:25:50
+    2026-06-04 09:25:59
+
+  atm_snapshot mismatch: 0
+  expiry mismatch:       0
+
+===========================================================
