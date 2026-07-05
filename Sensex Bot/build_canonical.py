@@ -104,6 +104,7 @@ def convert_to_ist(df):
         .dt.replace_time_zone("UTC")
         .dt.convert_time_zone("Asia/Kolkata")
         .dt.replace_time_zone(None)
+        .dt.cast_time_unit("us")
         .alias("timestamp")
     )
 
@@ -304,9 +305,11 @@ def main():
     # 8. Combine null-ATM and valid-ATM sections, reorder, sort
     # -------------------------------------------------------------------------
 
+    null_aligned = null_expanded.select(OUTPUT_COLUMNS)
+    valid_aligned = valid_with_options.select(OUTPUT_COLUMNS)
+
     canonical = (
-        pl.concat([null_expanded, valid_with_options], how="vertical")
-        .select(OUTPUT_COLUMNS)
+        pl.concat([null_aligned, valid_aligned], how="vertical")
         .sort(["timestamp", "contract_symbol"], nulls_last=True)
     )
 
