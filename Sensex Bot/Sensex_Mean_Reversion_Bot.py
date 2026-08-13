@@ -911,53 +911,53 @@ class Strategy:
 
                 elif self.state == "NO_POSITION":
 
-                    self.detect_regime()
+                    # self.detect_regime()
 
-                    if self.regime == "RANGE":
+                    # if self.regime == "RANGE":
 
-                        ce_signal, ce_z = self.evaluate_ce()
+                    ce_signal, ce_z = self.evaluate_ce()
 
-                        pe_signal, pe_z = self.evaluate_pe()
+                    pe_signal, pe_z = self.evaluate_pe()
 
-                        if ce_signal and pe_signal:
+                    if ce_signal and pe_signal:
 
-                            index_return = (
-                                self.engine.get_index_df()["close"]
-                                .pct_change()
-                                .tail(30)
-                                .sum()
-                            )
+                        index_return = (
+                            self.engine.get_index_df()["close"]
+                            .pct_change()
+                            .tail(30)
+                            .sum()
+                        )
 
-                            if index_return < 0:
-                                logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
-                                self.place_entry_order("CE")
+                        if index_return < 0:
+                            logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+                            self.place_entry_order("CE")
 
-                            elif index_return > 0:
-                                logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
-                                self.place_entry_order("PE")
-
-                            elif abs(ce_z) < abs(pe_z):
-
-                                logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
-                                self.place_entry_order("PE")
-
-                            else:
-
-                                logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
-                                self.place_entry_order("CE")
-
-
-                        elif pe_signal:
-
+                        elif index_return > 0:
                             logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
-
                             self.place_entry_order("PE")
 
-                        elif ce_signal:
+                        elif abs(ce_z) < abs(pe_z):
+
+                            logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+                            self.place_entry_order("PE")
+
+                        else:
 
                             logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
-
                             self.place_entry_order("CE")
+
+
+                    elif pe_signal:
+
+                        logger.info(f"[ENTRY SIGNAL] LONG PE | Z: {pe_z:.2f}")
+
+                        self.place_entry_order("PE")
+
+                    elif ce_signal:
+
+                        logger.info(f"[ENTRY SIGNAL] LONG CE | Z: {ce_z:.2f}")
+
+                        self.place_entry_order("CE")
 
             except Exception:
 

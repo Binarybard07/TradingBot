@@ -200,15 +200,17 @@ def main():
     # Excursion bounds
     avg_mfe = df_events["mfe"].mean()
     avg_mae = df_events["mae"].mean()
-    print(f"\nAverage MFE:              {avg_mfe * 100:+.3f}%")
-    print(f"Average MAE:              {avg_mae * 100:+.3f}%")
+    avg_mfe_str = f"{avg_mfe * 100:+.3f}%" if avg_mfe is not None else "N/A"
+    avg_mae_str = f"{avg_mae * 100:+.3f}%" if avg_mae is not None else "N/A"
+    print(f"\nAverage MFE:              {avg_mfe_str}")
+    print(f"Average MAE:              {avg_mae_str}")
 
     # Simple Sharpe Ratio (Mean Return / Std Dev of Return at MAX_HORIZON)
     max_return_col = f"return_{MAX_HORIZON}s"
     mean_max_ret = df_events[max_return_col].mean()
     std_max_ret = df_events[max_return_col].std()
     
-    if std_max_ret is not None and std_max_ret > 0:
+    if std_max_ret is not None and std_max_ret > 0 and mean_max_ret is not None:
         simple_sharpe = mean_max_ret / std_max_ret
         print(f"Simple Sharpe ({MAX_HORIZON}s):       {simple_sharpe:.3f}")
     else:
@@ -240,8 +242,11 @@ def main():
         
         print(f"{h:<8}s | {mean_str:<13} | {med_str:<13} | {win_rate_str:<10}")
         
+        # Ensure plot_means has identical length to FUTURE_HORIZONS using NaN for missing values
         if mean_ret is not None:
             plot_means.append(mean_ret * 100)
+        else:
+            plot_means.append(float('nan'))
 
     print("=" * 60)
 
