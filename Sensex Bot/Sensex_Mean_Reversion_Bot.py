@@ -47,6 +47,9 @@ load_dotenv()
 # CONFIG
 # =============================================================================
 
+LOCAL_TIMEZONE = "Asia/Kolkata"
+TIMESTAMP_UNIT = "ms"
+
 API_KEY = os.getenv("OPENALGO_API_KEY")
 
 HOST = os.getenv(
@@ -69,7 +72,7 @@ OPTION_EXCHANGE = "BFO"
 
 INDEX_SYMBOL = "SENSEX"
 
-EXPIRY = "09JUL26"
+EXPIRY = "20AUG26"
 
 # =============================================================================
 # SETTINGS
@@ -1251,6 +1254,14 @@ class MarketDataEngine:
     # CALLBACK
     # =========================================================================
 
+    def parse_tick_timestamp(self, raw_ts):
+
+        return (
+            pd.to_datetime(int(raw_ts), unit=TIMESTAMP_UNIT, utc=True)
+            .tz_convert(LOCAL_TIMEZONE)
+            .tz_localize(None)
+        )
+
     def on_tick(self, message):
 
         self.last_ws_callback_time = time.time()
@@ -1267,7 +1278,7 @@ class MarketDataEngine:
 
             exchange_ts = payload.get("timestamp")
 
-            timestamp = pd.to_datetime(exchange_ts)
+            timestamp = self.parse_tick_timestamp(exchange_ts)
 
             # =================================================================
             # SESSION ROLLOVER

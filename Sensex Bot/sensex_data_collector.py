@@ -54,9 +54,9 @@ INDEX_EXCHANGE = "BSE_INDEX"
 OPTION_EXCHANGE = "BFO"
 
 INDEX_SYMBOL = "SENSEX"
-EXPIRY = "04JUN26"
+EXPIRY = "20AUG26"
 
-BASE_DIR = Path("/home/ubuntu/TradingBot/Sensex Bot/data")
+BASE_DIR = Path(r"C:\Users\Jenish\Desktop\Trading Bot\Sensex Bot\data")
 
 MAX_ROWS_IN_MEMORY = 5000
 
@@ -216,7 +216,7 @@ class SensexCollector:
     def parse_tick_timestamp(self, raw_ts):
 
         return (
-            pd.to_datetime(raw_ts, unit=TIMESTAMP_UNIT, utc=True)
+            pd.to_datetime(int(raw_ts), unit=TIMESTAMP_UNIT, utc=True)
             .tz_convert(LOCAL_TIMEZONE)
             .tz_localize(None)
         )
